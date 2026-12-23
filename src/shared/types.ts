@@ -13,6 +13,26 @@ export interface Rect {
 
 // ── Animation pool ───────────────────────────────────────────────────────────
 
+/**
+ * Preferred animation video format:
+ * - `'auto'` (default): macOS uses `.mov` (HEVC-alpha, preserving transparency in WKWebView),
+ *   Windows/Linux use `.webm` (VP9-alpha). Automatically falls back to the other format if absent.
+ * - `'mov'`: prefer `.mov` (then `.mp4` / `.webm`).
+ * - `'webm'`: prefer `.webm` (then `.mov` / `.mp4`).
+ */
+export type AnimationFormat = 'auto' | 'mov' | 'webm';
+
+/**
+ * Click-through policy for a pet window:
+ * - `'auto'` (default): transparent margins pass clicks through to windows underneath,
+ *   while hovering over the pet body (or open menu) automatically captures mouse input.
+ * - `true`: full click-through — the entire pet window ignores mouse events so
+ *   clicks pass straight through to whatever is underneath.
+ * - `false`: no click-through — the window always receives mouse events directly
+ *   without cursor polling.
+ */
+export type ClickThroughMode = boolean | 'auto';
+
 /** One move (wander) animation with optional per-action overrides. */
 export interface MoveSpec {
   /** Minimum travel distance in px, scaled by petSize / 462. */
@@ -189,8 +209,14 @@ export interface PetConfig {
   name?: string;
   /** Animation canvas width in px; height is width × 9 / 16. Default 462. */
   size?: number;
-  /** Directory holding `<动画名>.webm` animation files. */
+  /** Directory holding `<动画名>.webm` / `<动画名>.mov` animation files. */
   assetsDir: string;
+  /**
+   * Preferred animation video format. Default `'auto'`: macOS prefers `.mov`
+   * (HEVC-alpha, avoiding VP9 WebM alpha loss in WKWebView); Windows/Linux
+   * prefer `.webm` (VP9-alpha).
+   */
+  animationFormat?: AnimationFormat;
   /** Animation pools. */
   animations: PetAnimations;
   /** Random-chain weights; remaining probability goes to category actions. */
@@ -221,6 +247,20 @@ export interface PetConfig {
    * leaves the pet body. Default 400.
    */
   hoverReleaseMs?: number;
+  /**
+   * Click-through policy: `'auto'` (default, transparent areas pass through,
+   * body intercepts clicks), `true` (entire window passes clicks through), or
+   * `false` (no click-through, window always receives mouse events directly).
+   */
+  clickThrough?: ClickThroughMode;
+  /** Keep the pet window always on top of other windows. Default true. */
+  alwaysOnTop?: boolean;
+  /** Show the pet across all virtual desktops / Spaces. Inherits app default (true). */
+  visibleOnAllWorkspaces?: boolean;
+  /** Float the pet above native fullscreen apps (macOS). Inherits app default (true). */
+  showInFullscreen?: boolean;
+  /** Override periodic always-on-top re-assertion for this pet (`true` | `false` | interval ms). */
+  topmostWatchdog?: boolean | number;
 }
 
 // ── Runtime command payloads (host → renderer) ───────────────────────────────
@@ -244,7 +284,7 @@ export interface SayPayload {
 export interface PlayPayload {
   /** Animation name from the pool; ignored when `url` is set. */
   name?: string;
-  /** External animation URL (webm). */
+  /** External animation URL (webm / mov) or local asset path. */
   url?: string;
   /** Flip the pet for this playback. Omitted = keep current facing. */
   facing?: Facing;
@@ -297,6 +337,7 @@ export type HostCommand =
   | { t: 'home' }
   | { t: 'status'; level: number; text?: string | null; terminal?: boolean }
   | { t: 'status-clear' }
+  | { t: 'click-through'; mode: ClickThroughMode }
   | { t: 'sound' };
 
 /** Menu tree sent to the renderer for the right-click menu. */
@@ -381,6 +422,14 @@ export interface RendererConfig {
   physics: PhysicsParams;
   /** Base URL for animation assets, e.g. `anim/`. */
   assetBase: string;
+  /** Host platform identifier (e.g. `'darwin'`, `'win32'`, `'linux'`). */
+  platform?: string;
+  /** Resolved animation format preference (`'mov'` on macOS, `'webm'` elsewhere unless overridden). */
+  preferredFormat?: 'mov' | 'webm';
+  /** Default animation video extension for this platform/format (e.g. `'.mov'` on macOS). */
+  defaultExt?: '.mov' | '.mp4' | '.webm';
+  /** Pre-resolved map of animation pool name → filename inside `assetsDir`. */
+  assetMap?: Record<string, string>;
   animations: PetAnimations;
   animationWeights: AnimationWeights;
   hitBox: HitBox;
@@ -409,4 +458,6 @@ export interface RendererConfig {
   /** Multi-monitor geometry (physical px). */
   geometry: DisplayGeometry;
   hoverReleaseMs: number;
+  /** Initial click-through policy for this pet window. Default `'auto'`. */
+  clickThrough?: ClickThroughMode;
 }

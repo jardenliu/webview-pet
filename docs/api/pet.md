@@ -58,7 +58,7 @@ playback.done.then((status) => console.log(status));
 
 ### playUrl(url, options?)
 
-播放外部 webm（不走素材池）。
+播放外部视频（webm / mov）或本地动画文件路径（不走素材池）。在 macOS 上传入本地 `.webm` 路径时，若同目录存在同名 `.mov` / `.mp4` 会自动优先使用以保留透明背景。
 
 ```ts
 pet.playUrl(url: string, options?: Omit<PlayOptions, 'loop'>): PlaybackHandle;
@@ -100,9 +100,16 @@ pet.getPose(): Pose;                      // { x, y, facing, ... }
 ```ts
 pet.show(): void;
 pet.hide(): void;
+pet.setClickThrough(mode: 'auto' | boolean): void; // 运行时设置点击穿透模式
+pet.getClickThrough(): 'auto' | boolean;           // 查询当前点击穿透模式
 pet.squash(amount = 0.55): void;   // Q 弹挤压反馈
 pet.playClickSound(): void;        // 手动播点击音效
 ```
+
+`clickThrough` 三种取值：
+- `'auto'`（默认）：透明区域穿透点击，鼠标移到宠物身体或菜单上时自动接收点击；
+- `true`：整窗点击穿透，所有鼠标事件直接穿透到下层窗口；
+- `false`：关闭点击穿透，窗口始终直接接收鼠标事件（不依赖光标位置轮询，适合多屏高 DPI 或 Linux Wayland 场景）。
 
 ## 睡觉
 

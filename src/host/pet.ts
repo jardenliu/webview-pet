@@ -4,14 +4,29 @@
  * throwing, sleep, exclusive locks, status linkage, menus and events.
  */
 import { EventEmitter } from 'node:events';
+import { existsSync, readdirSync } from 'node:fs';
+import { isAbsolute, resolve as resolvePath } from 'node:path';
+import { normalizeClickThroughMode } from '../shared/click-through.js';
 import {
   BUBBLE_DURATION_MS,
   DEFAULT_PHYSICS,
   SLEEP_REFUSE_MS,
   TERMINAL_BUBBLE_DURATION_MS,
 } from '../shared/constants.js';
+import {
+  buildAnimationAssetMap,
+  collectAnimationNames,
+  defaultVideoExtension,
+  hasVideoExtension,
+  isMacPlatform,
+  preferredVideoExtensions,
+  preferredVideoFormat,
+  stripVideoExtension,
+  type AnimationFormat,
+} from '../shared/media.js';
 import { pick, pickSleepSet, pickSlot } from '../shared/pickers.js';
 import type {
+  ClickThroughMode,
   Facing,
   MenuItemSpec,
   MovePayload,
@@ -126,6 +141,9 @@ export class Pet {
 
   private readonly emitter = new EventEmitter();
   private readonly physicsMerged: PhysicsParams;
+  private readonly platform: string;
+  private readonly animationFormat: AnimationFormat;
+  private clickThroughMode: ClickThroughMode;
   private rendererConfig: RendererConfig;
 
   private pose: Pose = { x: 0, y: 0, facing: 'left', sleeping: false, flying: false, dragging: false };
@@ -151,10 +169,22 @@ export class Pet {
   // Commands issued before the window exists are delivered on attach.
   private pendingCommands: Array<Parameters<PetWindow['send']>[0]> = [];
 
-  constructor(config: PetConfig, defaults: { physics?: Partial<PhysicsParams>; monitors: MonitorLike[]; primaryIndex?: number }) {
+  constructor(
+    config: PetConfig,
+    defaults: {
+      physics?: Partial<PhysicsParams>;
+      monitors: MonitorLike[];
+      primaryIndex?: number;
+      platform?: string;
+      clickThrough?: ClickThroughMode;
+    },
+  ) {
     this.config = config;
     this.id = config.id;
     this.name = config.name ?? config.id;
+    this.platform = defaults.platform ?? process.platform;
+    this.animationFormat = config.animationFormat ?? 'auto';
+    this.clickThroughMode = normalizeClickThroughMode(config.clickThrough ?? defaults.clickThrough ?? 'auto');
     this.physicsMerged = { ...DEFAULT_PHYSICS, ...(defaults.physics ?? {}), ...(config.physics ?? {}) };
     const geometry = buildGeometry(defaults.monitors);
     const fontSize = config.font?.size ?? 15;
@@ -164,6 +194,19 @@ export class Pet {
       hitBox: config.hitBox,
     });
     const home = computeHome(config.position, config.size ?? 462, geometry, defaults.primaryIndex ?? 0);
+    const preferredFormat = preferredVideoFormat(this.platform, this.animationFormat);
+    const defaultExt = defaultVideoExtension(this.platform, this.animationFormat);
+    const availableFiles = listAssetFiles(config.assetsDir);
+    const animNames = collectAnimationNames(config.animations);
+    const { assetMap, fallbacks } = buildAnimationAssetMap(animNames, availableFiles, this.platform, this.animationFormat);
+    if (isMacPlatform(this.platform) && preferredFormat === 'mov' && this.animationFormat !== 'webm') {
+      const webmFallbacks = fallbacks.filter((f) => f.resolved.ext === '.webm' && !hasVideoExtension(f.anim));
+      if (webmFallbacks.length > 0) {
+        console.warn(
+          `[webview-pet] macOS WKWebView 解码 VP9 WebM 会丢失透明通道（${webmFallbacks.length} 个动画未找到同名 .mov，已回退 .webm）。建议在 assetsDir 放置同名 HEVC-alpha .mov 文件以保留透明背景。`,
+        );
+      }
+    }
     this.rendererConfig = buildRendererConfig({
       petId: config.id,
       petName: this.name,
@@ -189,6 +232,11 @@ export class Pet {
       },
       sleepTexts: config.sleepTexts ?? {},
       hoverReleaseMs: config.hoverReleaseMs ?? 400,
+      clickThrough: this.clickThroughMode,
+      platform: this.platform,
+      preferredFormat,
+      defaultExt,
+      assetMap: Object.keys(assetMap).length > 0 ? assetMap : undefined,
     });
   }
 
@@ -406,9 +454,10 @@ export class Pet {
     return { playbackId, done };
   }
 
-  /** Play an external animation URL (webm) once. */
+  /** Play an external animation URL (webm / mov) or local animation file once. */
   playUrl(url: string, options: Omit<PlayOptions, 'loop'> = {}): PlaybackHandle {
-    return this.play(url, { ...options, url });
+    const resolvedUrl = resolvePlayUrl(url, this.platform, this.animationFormat);
+    return this.play(url, { ...options, url: resolvedUrl });
   }
 
   // ── Movement ───────────────────────────────────────────────────────────────
@@ -462,6 +511,25 @@ export class Pet {
 
   hide(): void {
     this.window?.hide();
+  }
+
+  /**
+   * Set the click-through policy for this pet window at runtime:
+   * - `'auto'` (default): transparent margins pass clicks through, body captures clicks.
+   * - `true`: full click-through — all clicks pass straight through the window.
+   * - `false`: no click-through — the window always receives mouse events directly.
+   */
+  setClickThrough(mode: ClickThroughMode): void {
+    const next = normalizeClickThroughMode(mode);
+    this.clickThroughMode = next;
+    this.rendererConfig = { ...this.rendererConfig, clickThrough: next };
+    this.window?.setClickThrough(next);
+    this.send({ t: 'click-through', mode: next });
+  }
+
+  /** Current click-through policy for this pet window. */
+  getClickThrough(): ClickThroughMode {
+    return this.clickThroughMode;
   }
 
   // ── Sleep ──────────────────────────────────────────────────────────────────
@@ -688,6 +756,37 @@ function resolveClickSound(clickSound: boolean | string | undefined): string | n
 function resolveImage(image: string | undefined): string | undefined {
   if (!image) return undefined;
   return image.startsWith('http') || image.startsWith('pet://') ? image : 'local/' + encodeURIComponent(image);
+}
+
+function listAssetFiles(assetsDir: string): Set<string> {
+  try {
+    return new Set(readdirSync(assetsDir));
+  } catch {
+    return new Set();
+  }
+}
+
+function resolvePlayUrl(url: string, platform: string, animationFormat: AnimationFormat): string {
+  if (!url) return url;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) return url;
+  if (url.startsWith('anim/') || url.startsWith('local/')) return url;
+  if (isAbsolute(url) || url.startsWith('.') || url.includes('/') || existsSync(url)) {
+    const abs = isAbsolute(url) ? url : resolvePath(url);
+    let target = abs;
+    if (defaultVideoExtension(platform, animationFormat) === '.mov' && abs.toLowerCase().endsWith('.webm')) {
+      const base = stripVideoExtension(abs);
+      for (const ext of preferredVideoExtensions(platform, animationFormat)) {
+        if (ext === '.webm') continue;
+        const sibling = base + ext;
+        if (existsSync(sibling)) {
+          target = sibling;
+          break;
+        }
+      }
+    }
+    return 'local/' + encodeURIComponent(target);
+  }
+  return url;
 }
 
 // Terminal bubble duration is exposed for consumers implementing custom UIs.

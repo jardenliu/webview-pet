@@ -3,13 +3,22 @@
  * renderer event plumbing, the click-through policy and the taskbar watchdog.
  */
 import {
+  fixedIgnoreCursorEvents,
+  initialIgnoreCursorEvents,
+  normalizeClickThroughMode,
+} from '../shared/click-through.js';
+import {
+  HOVER_RELEASE_MS,
+  MACOS_PET_WINDOW_LEVEL,
   POINTER_POLL_MS,
   TASKBAR_WATCHDOG_MS,
-  HOVER_RELEASE_MS,
+  TOPMOST_WATCHDOG_MS,
+  buildMacOSCollectionBehavior,
 } from '../shared/constants.js';
-import type { HostCommand, RendererConfig } from '../shared/types.js';
+import type { ClickThroughMode, HostCommand, RendererConfig } from '../shared/types.js';
 import { createAssetHandler, type AssetContext } from './assets.js';
 import type { WindowMetrics } from './geometry.js';
+import { configureMacOSApplication, configureMacOSWindow } from './macos-window.js';
 
 export interface PetWindowCallbacks {
   onReady(): void;
@@ -26,6 +35,13 @@ export interface PetWindowOptions {
   y: number;
   devtools: boolean;
   taskbarWatchdog: boolean;
+  topmostWatchdog?: boolean | number;
+  alwaysOnTop?: boolean;
+  clickThrough?: ClickThroughMode;
+  visibleOnAllWorkspaces?: boolean;
+  showInFullscreen?: boolean;
+  macosAccessory?: boolean;
+  platform?: string;
   hoverReleaseMs: number;
 }
 
@@ -56,14 +72,17 @@ export class PetWindow {
   private queue: HostCommand[] = [];
   private ready = false;
   private disposed = false;
+  private hidden = false;
 
   // Click-through policy state
+  private clickThrough: ClickThroughMode;
   private interactive = false;
   private busy = false;
   private inputRects: Array<{ x: number; y: number; width: number; height: number }> = [];
   private hoverTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private taskbarTimer: ReturnType<typeof setInterval> | null = null;
+  private topmostTimer: ReturnType<typeof setInterval> | null = null;
 
   // Window position (physical px, top-left) and pet box position
   winX: number;
@@ -83,6 +102,11 @@ export class PetWindow {
     this.boxX = Math.round(opts.x);
     this.boxY = Math.round(opts.y);
 
+    const platform = opts.platform ?? process.platform;
+    const alwaysOnTop = opts.alwaysOnTop ?? true;
+    const visibleOnAllWorkspaces = opts.visibleOnAllWorkspaces ?? true;
+    this.clickThrough = normalizeClickThroughMode(opts.clickThrough ?? opts.config.clickThrough);
+
     const win = app.createBrowserWindow({
       title: opts.title,
       width: Math.round(opts.metrics.width),
@@ -91,9 +115,10 @@ export class PetWindow {
       y: this.winY,
       transparent: true,
       decorations: false,
-      alwaysOnTop: true,
+      alwaysOnTop,
       alwaysOnBottom: false,
       visible: true,
+      visibleOnAllWorkspaces,
       focused: false,
       resizable: false,
       maximizable: false,
@@ -125,6 +150,10 @@ export class PetWindow {
       /* optional */
     }
 
+    if (platform === 'darwin') {
+      this.applyMacOSWindowBehavior(true);
+    }
+
     webview.onIpcMessage((message) => this.handleIpc(message));
     win.on('close', (event) => this.cb.onClose(event));
     win.on('move', (e) => {
@@ -133,10 +162,10 @@ export class PetWindow {
       this.syncBoxFromWindow();
     });
 
-    this.startPointerPolling();
-    if (opts.taskbarWatchdog && process.platform === 'win32') this.startTaskbarWatchdog();
-    // Start click-through; the poller opens it up when the cursor hits the body.
-    win.setIgnoreCursorEvents(true);
+    if (opts.taskbarWatchdog && platform === 'win32') this.startTaskbarWatchdog();
+    const wantTopmost = opts.topmostWatchdog ?? (platform === 'darwin' || platform === 'win32');
+    if (alwaysOnTop && wantTopmost !== false) this.startTopmostWatchdog(wantTopmost);
+    this.applyClickThroughPolicy();
   }
 
   // ── Positioning ────────────────────────────────────────────────────────────
@@ -249,7 +278,15 @@ export class PetWindow {
 
   // ── Click-through policy ───────────────────────────────────────────────────
 
+  private stopPointerPolling(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
   private startPointerPolling(): void {
+    if (this.pollTimer) return;
     this.pollTimer = setInterval(() => {
       if (this.disposed) return;
       try {
@@ -259,6 +296,38 @@ export class PetWindow {
       }
     }, POINTER_POLL_MS);
     this.pollTimer.unref?.();
+  }
+
+  private applyClickThroughPolicy(): void {
+    if (this.disposed) return;
+    if (this.hoverTimer) {
+      clearTimeout(this.hoverTimer);
+      this.hoverTimer = null;
+    }
+    const fixed = fixedIgnoreCursorEvents(this.clickThrough);
+    if (fixed !== null) {
+      this.stopPointerPolling();
+      this.setInteractive(!fixed, true);
+      return;
+    }
+    // `'auto'`: start click-through, poll cursor position to enable input over body/menus.
+    this.setInteractive(!initialIgnoreCursorEvents('auto'), true);
+    this.startPointerPolling();
+    this.evaluateInteractive(true);
+  }
+
+  /** Update click-through mode at runtime. */
+  setClickThrough(mode: ClickThroughMode): void {
+    this.clickThrough = normalizeClickThroughMode(mode);
+    this.config = { ...this.config, clickThrough: this.clickThrough };
+    (this.opts as { clickThrough?: ClickThroughMode }).clickThrough = this.clickThrough;
+    (this.opts as { config: RendererConfig }).config = this.config;
+    this.applyClickThroughPolicy();
+  }
+
+  /** Current click-through mode. */
+  getClickThrough(): ClickThroughMode {
+    return this.clickThrough;
   }
 
   private cursorInHit(): boolean {
@@ -280,33 +349,48 @@ export class PetWindow {
     return false;
   }
 
-  private evaluateInteractive(): void {
+  private evaluateInteractive(force = false): void {
     if (this.disposed) return;
+    const fixed = fixedIgnoreCursorEvents(this.clickThrough);
+    if (fixed !== null) {
+      if (this.hoverTimer) {
+        clearTimeout(this.hoverTimer);
+        this.hoverTimer = null;
+      }
+      this.setInteractive(!fixed, force);
+      return;
+    }
     const want = this.busy || this.cursorInHit();
     if (want) {
       if (this.hoverTimer) {
         clearTimeout(this.hoverTimer);
         this.hoverTimer = null;
       }
-      this.setInteractive(true);
+      this.setInteractive(true, force);
       return;
     }
-    if (!this.interactive) return;
+    if (!this.interactive && !force) return;
     // Dwell before releasing: keeps click-drag sequences across the margin sane.
     if (this.hoverTimer) return;
+    const releaseMs = force ? 0 : Math.max(0, this.opts.hoverReleaseMs ?? HOVER_RELEASE_MS);
+    if (releaseMs === 0) {
+      if (this.disposed || this.busy || this.cursorInHit()) return;
+      this.setInteractive(false, true);
+      return;
+    }
     this.hoverTimer = setTimeout(
       () => {
         this.hoverTimer = null;
-        if (this.disposed || this.busy || this.cursorInHit()) return;
+        if (this.disposed || this.clickThrough !== 'auto' || this.busy || this.cursorInHit()) return;
         this.setInteractive(false);
       },
-      Math.max(0, this.opts.hoverReleaseMs ?? HOVER_RELEASE_MS),
+      releaseMs,
     );
     this.hoverTimer.unref?.();
   }
 
-  private setInteractive(next: boolean): void {
-    if (this.interactive === next) return;
+  private setInteractive(next: boolean, force = false): void {
+    if (!force && this.interactive === next) return;
     this.interactive = next;
     try {
       this.win.setIgnoreCursorEvents(!next);
@@ -325,6 +409,65 @@ export class PetWindow {
       }
     }, TASKBAR_WATCHDOG_MS);
     this.taskbarTimer.unref?.();
+  }
+
+  private startTopmostWatchdog(setting: true | number): void {
+    const interval =
+      typeof setting === 'number' && Number.isFinite(setting) && setting > 0
+        ? Math.max(1000, Math.floor(setting))
+        : TOPMOST_WATCHDOG_MS;
+    this.topmostTimer = setInterval(() => {
+      if (this.disposed || this.hidden) return;
+      try {
+        if (!this.win.isVisible()) return;
+        if (this.opts.alwaysOnTop ?? true) {
+          this.win.setAlwaysOnTop(true);
+        }
+        if (this.platform === 'darwin') {
+          this.applyMacOSWindowBehavior(false);
+        }
+      } catch {
+        /* window may be gone */
+      }
+    }, interval);
+    this.topmostTimer.unref?.();
+  }
+
+  private get platform(): string {
+    return this.opts.platform ?? process.platform;
+  }
+
+  private applyMacOSWindowBehavior(orderFront: boolean): void {
+    if (this.platform !== 'darwin') return;
+    const alwaysOnTop = this.opts.alwaysOnTop ?? true;
+    const visibleOnAllWorkspaces = this.opts.visibleOnAllWorkspaces ?? true;
+    const showInFullscreen = this.opts.showInFullscreen ?? true;
+    if (!alwaysOnTop && !visibleOnAllWorkspaces && !showInFullscreen) return;
+
+    if (this.opts.macosAccessory ?? true) {
+      configureMacOSApplication({ accessory: true });
+    }
+
+    const collectionBehavior = buildMacOSCollectionBehavior({
+      visibleOnAllWorkspaces,
+      showInFullscreen,
+      ignoreWindowCycle: true,
+      stationary: true,
+    });
+    const level = alwaysOnTop ? MACOS_PET_WINDOW_LEVEL : -1;
+    const handle = this.win.getNativeHandle();
+    const ok = configureMacOSWindow(handle, { collectionBehavior, level, orderFront });
+    if (!ok && handle === 0n) {
+      const retry = setTimeout(() => {
+        if (this.disposed || this.hidden) return;
+        try {
+          configureMacOSWindow(this.win.getNativeHandle(), { collectionBehavior, level, orderFront });
+        } catch {
+          /* disposed */
+        }
+      }, 16);
+      retry.unref?.();
+    }
   }
 
   // ── Misc ───────────────────────────────────────────────────────────────────
@@ -346,16 +489,24 @@ export class PetWindow {
   }
 
   show(): void {
+    this.hidden = false;
     try {
       this.win.show();
       this.win.setSkipTaskbar(true);
-      this.win.setAlwaysOnTop(true);
+      if (this.opts.alwaysOnTop ?? true) {
+        this.win.setAlwaysOnTop(true);
+      }
+      if (this.platform === 'darwin') {
+        this.applyMacOSWindowBehavior(true);
+      }
+      this.applyClickThroughPolicy();
     } catch {
       /* disposed */
     }
   }
 
   hide(): void {
+    this.hidden = true;
     try {
       this.win.hide();
     } catch {
@@ -368,9 +519,11 @@ export class PetWindow {
     this.disposed = true;
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.taskbarTimer) clearInterval(this.taskbarTimer);
+    if (this.topmostTimer) clearInterval(this.topmostTimer);
     if (this.hoverTimer) clearTimeout(this.hoverTimer);
     this.pollTimer = null;
     this.taskbarTimer = null;
+    this.topmostTimer = null;
     this.hoverTimer = null;
     try {
       this.webview.dispose();

@@ -16,19 +16,32 @@ bun add webview-pet
 
 ## 准备动画素材
 
-宠物的每一个动作都是一段 **VP9-alpha webm**（带透明通道），放在一个目录里，文件名（不含扩展名）即动画名：
+宠物的每一个动作都是一段带透明通道的动画视频，放在一个目录里，文件名（不含扩展名）即动画名：
+
+- **Windows / Linux**：使用 **VP9-alpha `.webm`**
+- **macOS**：WKWebView 解码 VP9 WebM 时会丢失 alpha 通道，建议同时提供同名 **HEVC-alpha `.mov`**（库在 macOS 上默认优先加载 `.mov` 以保留透明背景，缺失时自动回退 `.webm`）
 
 ```
 assets/animation/
 ├── 待机呼吸.webm
+├── 待机呼吸.mov      # macOS WKWebView 透明通道
 ├── 东张西望.webm
+├── 东张西望.mov
 ├── 被拖拽.webm
+├── 被拖拽.mov
 ├── 点击开心.webm
+├── 点击开心.mov
 ├── 走路.webm
+├── 走路.mov
 ├── 睡觉-开始.webm
+├── 睡觉-开始.mov
 ├── 睡觉-循环.webm
-└── 睡觉-起来.webm
+├── 睡觉-循环.mov
+├── 睡觉-起来.webm
+└── 睡觉-起来.mov
 ```
+
+已有 `.webm` 素材可用 `bun run convert:mov ./assets/animation` 一键转为 HEVC-alpha `.mov`。
 
 ::: details 没有素材？仓库里有演示素材
 [`examples/assets/`](https://github.com/jardenliu/webview-pet/tree/main/examples/assets) 里有一套完整的演示动画（含睡觉三件套），克隆仓库即可试用。

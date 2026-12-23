@@ -17,7 +17,8 @@ interface PetConfig {
   id: string;                 // 唯一 id（必填）
   name?: string;              // 显示名，默认 = id
   size?: number;              // 画框宽 px，高 = 宽 × 9/16，默认 462
-  assetsDir: string;          // <动画名>.webm 素材目录（必填）
+  assetsDir: string;          // <动画名>.webm / .mov 素材目录（必填）
+  animationFormat?: 'auto' | 'mov' | 'webm'; // 视频格式偏好，默认 'auto'（macOS 优先 .mov）
   animations: PetAnimations;  // 动画池（必填）
   animationWeights?: AnimationWeights;
   physics?: Partial<PhysicsParams>;   // 覆盖全局物理
@@ -30,6 +31,11 @@ interface PetConfig {
   bubble?: BubbleConfig;
   menu?: MenuItemSpec[];
   hoverReleaseMs?: number;    // 命中区释放延迟，默认 400
+  clickThrough?: 'auto' | boolean; // 点击穿透：'auto'(默认) | true(整窗穿透) | false(不穿透)
+  alwaysOnTop?: boolean;      // 窗口置顶，默认 true
+  visibleOnAllWorkspaces?: boolean; // 跨虚拟桌面 / Spaces 显示，默认 true
+  showInFullscreen?: boolean; // macOS 覆盖原生全屏应用，默认 true
+  topmostWatchdog?: boolean | number; // 覆盖全局置顶保活策略
 }
 ```
 

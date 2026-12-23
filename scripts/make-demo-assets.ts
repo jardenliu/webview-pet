@@ -1,11 +1,14 @@
 /**
  * Demo asset generator: draws a small original blob character and encodes a
- * pool of VP9-alpha webm animations (the same form dsh-pet ships: 640×360,
- * `alpha_mode=1`) with ffmpeg. Output lands in examples/assets/.
+ * pool of VP9-alpha webm animations (640×360, `alpha_mode=1`) plus, on macOS
+ * (or with `--mov`), HEVC-alpha `.mov` files for WKWebView alpha transparency.
+ * Output lands in examples/assets/.
  *
- * Usage: bun run scripts/make-demo-assets.ts
+ * Usage:
+ *   bun run scripts/make-demo-assets.ts             # .webm + .mov on macOS, .webm elsewhere
+ *   bun run scripts/make-demo-assets.ts --mov       # always generate .mov as well
+ *   bun run scripts/make-demo-assets.ts --webm-only # only generate .webm
  */
-import { $ } from 'bun';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -383,38 +386,14 @@ const recipes: Recipe[] = [
 
 // ── Frame encoding via ffmpeg ────────────────────────────────────────────────
 
-async function encode(recipe: Recipe): Promise<void> {
-  const frames = Math.round(recipe.duration * FPS);
-  const outFile = join(outDir, `${recipe.name}.webm`);
-  const ff = Bun.spawn(
-    [
-      'ffmpeg',
-      '-y',
-      '-f',
-      'rawvideo',
-      '-pix_fmt',
-      'rgba',
-      '-s',
-      `${W}x${H}`,
-      '-r',
-      String(FPS),
-      '-i',
-      '-',
-      '-c:v',
-      'libvpx-vp9',
-      '-pix_fmt',
-      'yuva420p',
-      '-auto-alt-ref',
-      '0',
-      '-b:v',
-      '0',
-      '-crf',
-      '32',
-      '-an',
-      outFile,
-    ],
-    { stdin: 'pipe', stdout: 'ignore', stderr: 'pipe' },
-  );
+const argv = new Set(process.argv.slice(2));
+const wantWebmOnly = argv.has('--webm-only');
+const wantMovOnly = argv.has('--mov-only');
+const wantMov = !wantWebmOnly && (process.platform === 'darwin' || argv.has('--mov') || wantMovOnly);
+const wantWebm = !wantMovOnly;
+
+async function spawnFfmpegWithFrames(args: string[], frames: number, recipe: Recipe): Promise<{ code: number; err: string }> {
+  const ff = Bun.spawn(['ffmpeg', '-y', ...args], { stdin: 'pipe', stdout: 'ignore', stderr: 'pipe' });
   for (let f = 0; f < frames; f++) {
     const img = newImg();
     recipe.draw(img, f / FPS);
@@ -423,13 +402,72 @@ async function encode(recipe: Recipe): Promise<void> {
   await ff.stdin.end();
   const code = await ff.exited;
   const err = await new Response(ff.stderr).text();
+  return { code, err };
+}
+
+const rawInputArgs = ['-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${W}x${H}`, '-r', String(FPS), '-i', '-'];
+
+async function encodeWebm(recipe: Recipe, frames: number): Promise<void> {
+  const outFile = join(outDir, `${recipe.name}.webm`);
+  const { code, err } = await spawnFfmpegWithFrames(
+    [...rawInputArgs, '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0', '-b:v', '0', '-crf', '32', '-an', outFile],
+    frames,
+    recipe,
+  );
   if (code !== 0) {
-    console.error(`[assets] ${recipe.name} failed:`, err.slice(-400));
+    console.error(`[assets] ${recipe.name}.webm failed:`, err.slice(-400));
     process.exit(1);
   }
   console.log(`[assets] ${recipe.name}.webm (${frames} frames)`);
 }
 
+async function encodeMov(recipe: Recipe, frames: number): Promise<void> {
+  const outFile = join(outDir, `${recipe.name}.mov`);
+  // Prefer Apple VideoToolbox HEVC-with-Alpha (`hvc1`, hardware-accelerated, compact);
+  // fall back to ProRes 4444 if VideoToolbox HEVC-alpha is unavailable.
+  const hevc = await spawnFfmpegWithFrames(
+    [
+      ...rawInputArgs,
+      '-pix_fmt',
+      'bgra',
+      '-c:v',
+      'hevc_videotoolbox',
+      '-q:v',
+      '60',
+      '-alpha_quality',
+      '0.8',
+      '-tag:v',
+      'hvc1',
+      '-allow_sw',
+      '1',
+      '-movflags',
+      '+faststart',
+      '-an',
+      outFile,
+    ],
+    frames,
+    recipe,
+  );
+  if (hevc.code === 0) {
+    console.log(`[assets] ${recipe.name}.mov (HEVC-alpha, ${frames} frames)`);
+    return;
+  }
+  const prores = await spawnFfmpegWithFrames(
+    [...rawInputArgs, '-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le', '-movflags', '+faststart', '-an', outFile],
+    frames,
+    recipe,
+  );
+  if (prores.code !== 0) {
+    console.error(`[assets] ${recipe.name}.mov failed:`, prores.err.slice(-400));
+    process.exit(1);
+  }
+  console.log(`[assets] ${recipe.name}.mov (ProRes 4444, ${frames} frames)`);
+}
+
 console.log(`[assets] generating ${recipes.length} demo animations → ${outDir}`);
-for (const recipe of recipes) await encode(recipe);
+for (const recipe of recipes) {
+  const frames = Math.round(recipe.duration * FPS);
+  if (wantWebm) await encodeWebm(recipe, frames);
+  if (wantMov) await encodeMov(recipe, frames);
+}
 console.log('[assets] done');

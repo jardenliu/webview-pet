@@ -29,6 +29,15 @@
  */
 export { PetApp, type PetAppOptions, type TrayOptions, type PetAppEventMap } from './host/app.js';
 export {
+  initMacOSWindowBridge,
+  configureMacOSApplication,
+  configureMacOSWindow,
+  isMacOSNativeEnhancementAvailable,
+  type MacOSWindowConfig,
+  type MacOSWindowBridge,
+  type MacOSBridgeKind,
+} from './host/macos-window.js';
+export {
   Pet,
   type SayOptions,
   type PlayOptions,
@@ -53,9 +62,11 @@ export {
 
 // Shared types (config shapes)
 export type {
+  AnimationFormat,
   AnimationWeights,
   BubbleConfig,
   CategoryPool,
+  ClickThroughMode,
   Corner,
   DisplayGeometry,
   EventSlot,
@@ -90,6 +101,17 @@ export {
   GROUND_FRICTION,
   THROW_SPEED_ANCHOR,
   PET_SIZE_REF,
+  TASKBAR_WATCHDOG_MS,
+  TOPMOST_WATCHDOG_MS,
+  MACOS_CB_CAN_JOIN_ALL_SPACES,
+  MACOS_CB_STATIONARY,
+  MACOS_CB_IGNORES_CYCLE,
+  MACOS_CB_FULL_SCREEN_AUXILIARY,
+  MACOS_PET_COLLECTION_BEHAVIOR,
+  MACOS_ACTIVATION_POLICY_ACCESSORY,
+  MACOS_PET_WINDOW_LEVEL,
+  buildMacOSCollectionBehavior,
+  type MacOSCollectionBehaviorOptions,
 } from './shared/constants.js';
 export {
   pick,
@@ -108,3 +130,30 @@ export {
   type DragSample,
 } from './shared/physics.js';
 export { anchorPixel, planMove, type MovePlan } from './shared/motion.js';
+export {
+  normalizeClickThroughMode,
+  shouldPollForClickThrough,
+  initialIgnoreCursorEvents,
+  fixedIgnoreCursorEvents,
+} from './shared/click-through.js';
+export {
+  VIDEO_EXTENSIONS,
+  hasVideoExtension,
+  getVideoExtension,
+  stripVideoExtension,
+  isMacPlatform,
+  preferredVideoExtensions,
+  defaultVideoExtension,
+  preferredVideoFormat,
+  mimeTypeForVideoExt,
+  resolveAnimationFile,
+  collectAnimationNames,
+  buildAnimationAssetMap,
+  buildAnimationUrl,
+  shouldLoadVideoViaBlob,
+  parseByteRange,
+  type VideoExt,
+  type ResolvedAnimationFile,
+  type ByteRangeResult,
+  type AnimationAssetMapResult,
+} from './shared/media.js';

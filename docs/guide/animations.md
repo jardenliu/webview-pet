@@ -4,9 +4,12 @@
 
 ## 动画文件
 
-- 格式：**VP9 alpha webm**（带透明通道），16:9 画布（640×360 逻辑分辨率）。
-- 命名：文件名（不含 `.webm`）就是动画名，API 里用同名字符串引用。
-- 同名文件放一个目录，通过 `assetsDir` 传入。
+- 画布：16:9（640×360 逻辑分辨率）。
+- 命名：文件名（不含扩展名）就是动画名，API 里用同名字符串引用；文件放在 `assetsDir` 目录内。
+- 透明视频格式（按平台自动选择）：
+  - **Windows / Linux**：**VP9-alpha `.webm`**（`ffmpeg -c:v libvpx-vp9 -pix_fmt yuva420p -auto-alt-ref 0`）
+  - **macOS（WKWebView）**：**HEVC-alpha `.mov`**（或 `.mp4`）。macOS WKWebView 支持 VP9 WebM 解码但会丢失透明通道（背景变黑），而 HEVC-alpha `.mov` 可原生保留透明背景。可通过 `animationFormat: 'auto' | 'mov' | 'webm'` 覆盖默认策略（默认 `'auto'`：macOS 优先 `.mov`，其他平台优先 `.webm`，缺失时自动回退）。
+  - 跨平台打包：在 `assetsDir` 同时放 `<动画名>.webm` 和 `<动画名>.mov`，各平台自动选用最合适格式。批量转换命令：`bun run convert:mov ./assets/animation`。
 
 ## 动画池一览
 
@@ -126,7 +129,7 @@ playback.done.then((status) => {
 });
 ```
 
-`pet.playUrl(url)` 可以播放外部 webm（不进素材目录）。`pet.play(name, { loop: true })` 的循环播放会被下一次 `play` / 拖拽 / 睡觉等打断。
+`pet.playUrl(url)` 可以播放外部视频（webm / mov）或本地动画文件（不进素材目录）。`pet.play(name, { loop: true })` 的循环播放会被下一次 `play` / 拖拽 / 睡觉等打断。
 
 ## 音效
 

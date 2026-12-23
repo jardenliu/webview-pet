@@ -70,11 +70,22 @@ pet.getPose();         // { x, y, facing, ... } 查询当前位姿
 
 ## 点击穿透
 
-窗口整体透明置顶，但**只有宠物身体命中框**响应鼠标，其余像素穿透到下层应用，不挡工作。
+窗口整体透明置顶，默认按 `'auto'` 策略工作：**只有宠物身体命中框**响应鼠标，其余像素穿透到下层应用，不挡工作。可通过 `clickThrough` 参数在创建时或运行时控制是否穿透点击：
+
+```ts
+// 创建时配置（PetAppOptions 或 PetConfig）
+clickThrough: 'auto', // 'auto'（默认：透明区穿透，身体可点击） | true（整窗穿透点击） | false（关闭穿透，窗口直接接收点击）
+
+// 运行时切换
+pet.setClickThrough(true);   // 开启整窗点击穿透（鼠标点穿宠物窗）
+pet.setClickThrough(false);  // 关闭点击穿透（窗口直接接收鼠标事件）
+pet.setClickThrough('auto'); // 恢复透明区自动穿透
+pet.getClickThrough();       // 查询当前模式
+```
 
 ```ts
 hitBox: { x0: 200, y0: 80, x1: 440, y1: 360 },  // 640×360 画布坐标
 hoverReleaseMs: 400,                            // 指针离开身体后延迟释放 ms
 ```
 
-不配 `hitBox` 时按动画内容自动估算。
+不配 `hitBox` 时使用默认命中区；在 `clickThrough: false` 模式下窗口直接接收鼠标事件，无需光标轮询。

@@ -5,9 +5,11 @@
 import { Application as NativeApplication, Notification, type TrayIcon, type BrowserWindow as NativeBrowserWindow } from '@webviewjs/webview';
 import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
+import { normalizeClickThroughMode } from '../shared/click-through.js';
 import { bodyPixelBox, collidePet, rectsOverlap } from '../shared/physics.js';
-import type { PetConfig, PhysicsParams, Rect } from '../shared/types.js';
+import type { ClickThroughMode, PetConfig, PhysicsParams, Rect } from '../shared/types.js';
 import { buildRendererConfig, computeWindowMetrics, type MonitorLike } from './geometry.js';
+import { configureMacOSApplication, initMacOSWindowBridge } from './macos-window.js';
 import { Pet } from './pet.js';
 import { PetWindow, type FlightState } from './pet-window.js';
 import type { AssetContext } from './assets.js';
@@ -27,12 +29,37 @@ export interface PetAppOptions {
   physics?: Partial<PhysicsParams>;
   /** System-tray icon and menu. Omit for no tray. */
   tray?: TrayOptions;
-  /** Re-assert skip-taskbar periodically (Windows explorer rebuild workaround). */
+  /** Re-assert skip-taskbar periodically (Windows explorer rebuild workaround). Default true. */
   taskbarWatchdog?: boolean;
+  /**
+   * Periodically re-assert always-on-top so pets stay above other windows.
+   * `true` uses `TOPMOST_WATCHDOG_MS` (10 000 ms), a positive number sets a custom
+   * interval in ms, `false` disables it. Default `true` on macOS and Windows, `false` on Linux.
+   */
+  topmostWatchdog?: boolean | number;
+  /** Keep pet windows always on top of other windows. Default true. */
+  alwaysOnTop?: boolean;
+  /**
+   * Default click-through policy for all pets: `'auto'` (default, transparent areas
+   * pass through, body captures clicks), `true` (entire window passes clicks through),
+   * or `false` (no click-through, window always receives mouse events directly).
+   */
+  clickThrough?: ClickThroughMode;
+  /** Show pet windows across all virtual desktops / Spaces. Default true. */
+  visibleOnAllWorkspaces?: boolean;
+  /** Float pet windows above native fullscreen apps (macOS). Default true. */
+  showInFullscreen?: boolean;
+  /**
+   * On macOS, run with `NSApplicationActivationPolicyAccessory` (no Dock icon,
+   * required for floating above native fullscreen apps). Default true.
+   */
+  macosAccessory?: boolean;
   /** Open the webview devtools for every pet window. */
   devtools?: boolean;
   /** Keep the app running after all pet windows are closed. Default false. */
   keepAliveAfterClose?: boolean;
+  /** Host platform identifier override (defaults to `process.platform`). */
+  platform?: string;
 }
 
 export interface PetAppEventMap {
@@ -110,6 +137,8 @@ export class PetApp {
       physics: this.options.physics,
       monitors,
       primaryIndex: this.primaryIndexCache,
+      platform: this.options.platform,
+      clickThrough: this.options.clickThrough,
     });
     if (this.started) {
       this.attachPet(pet);
@@ -149,7 +178,16 @@ export class PetApp {
       assetsDir: pet.config.assetsDir,
       fontFile: cfg.font.file,
       config: () => pet.renderer,
+      platform: this.options.platform,
+      animationFormat: pet.config.animationFormat ?? 'auto',
     };
+    const platform = this.options.platform ?? process.platform;
+    const alwaysOnTop = pet.config.alwaysOnTop ?? this.options.alwaysOnTop ?? true;
+    const clickThrough = normalizeClickThroughMode(pet.getClickThrough() ?? this.options.clickThrough ?? 'auto');
+    const visibleOnAllWorkspaces = pet.config.visibleOnAllWorkspaces ?? this.options.visibleOnAllWorkspaces ?? true;
+    const showInFullscreen = pet.config.showInFullscreen ?? this.options.showInFullscreen ?? true;
+    const topmostWatchdog =
+      pet.config.topmostWatchdog ?? this.options.topmostWatchdog ?? (platform === 'darwin' || platform === 'win32');
     const win = new PetWindow(
       this.app,
       {
@@ -161,6 +199,13 @@ export class PetApp {
         y: pet.home.y,
         devtools: this.options.devtools ?? false,
         taskbarWatchdog: this.options.taskbarWatchdog ?? true,
+        topmostWatchdog,
+        alwaysOnTop,
+        clickThrough,
+        visibleOnAllWorkspaces,
+        showInFullscreen,
+        macosAccessory: this.options.macosAccessory ?? true,
+        platform,
         hoverReleaseMs: pet.config.hoverReleaseMs ?? 400,
       },
       {
@@ -245,7 +290,14 @@ export class PetApp {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    const platform = this.options.platform ?? process.platform;
+    if (platform === 'darwin') {
+      await initMacOSWindowBridge();
+    }
     await this.app.whenReady({ autoRun: true });
+    if (platform === 'darwin' && (this.options.macosAccessory ?? true)) {
+      configureMacOSApplication({ accessory: true });
+    }
     for (const pet of this.pendingPets.splice(0)) this.attachPet(pet);
     this.createTray();
     this.startMonitorWatch();

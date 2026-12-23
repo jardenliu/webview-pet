@@ -4,7 +4,7 @@
 
 **为任意 Node.js / Bun 项目快速接入桌面宠物（桌宠）能力**
 
-Transparent always-on-top pet windows with webm alpha animation, drag &amp; throw
+Transparent always-on-top pet windows with webm / HEVC-alpha mov animation, drag &amp; throw
 physics, speech bubbles, sleep, locks, menus and multi-pet support — all driven
 by plain function calls. Powered by [`@webviewjs/webview`](https://www.npmjs.com/package/@webviewjs/webview)
 (Tauri's tao/wry), no Electron.
@@ -16,7 +16,7 @@ by plain function calls. Powered by [`@webviewjs/webview`](https://www.npmjs.com
 ## 特性
 
 - 🫧 **气泡说话** — `pet.say()` 文字/配图气泡，自动排优先级、限时消失
-- 🎬 **动画池播放** — VP9-alpha webm 双缓冲交叉淡入，待机/转向/拖拽/点击/漫游/事件/睡觉全链
+- 🎬 **动画池播放** — 透明视频双缓冲交叉淡入（Windows/Linux 用 VP9-alpha `.webm`，macOS 自动兼容 HEVC-alpha `.mov` 避免 WKWebView 丢失透明通道），待机/转向/拖拽/点击/漫游/事件/睡觉全链
 - 🎲 **随机链** — 权重掷骰（待机/转向/走位/分类小动作），`fixed` 模式不乱跑
 - 🖱️ **拖拽手感** — 过阻尼弹簧跟手、甩抛初速估算、弹弓（双击后拉）、落地 Q 弹
 - 🚀 **抛掷物理** — 重力/反弹/摩擦/多屏边界/屏间穿越、`confineToScreen` 锁屏
@@ -25,7 +25,7 @@ by plain function calls. Powered by [`@webviewjs/webview`](https://www.npmjs.com
 - 📊 **状态联动** — 外部状态档位 → 对应动画 + 气泡（如「思考中/干活中/完成」）
 - 🧩 **右键菜单** — 内置项 + 动作树 + 自定义菜单项（分组子菜单）
 - 🐾 **多宠物** — 一宠一窗、跨宠碰撞（动量守恒）、托盘统一管理
-- 🪟 **点击穿透** — 只有宠物身体响应鼠标，其余区域穿透到下层窗口
+- 🪟 **常驻最前 & 点击穿透** — 默认置顶、跨桌面（Spaces）、覆盖 macOS 原生全屏应用、周期性置顶保活；支持 `clickThrough: true \| false \| 'auto'` 配置与运行时切换
 - 📦 **零 DSH / 零 Electron 依赖** — 纯函数 API，任何 Node.js ≥ 20 或 Bun 项目可调用
 
 ## 安装
@@ -101,9 +101,11 @@ bun examples/multi.mjs    # 双宠 + 跨宠碰撞
 动画文件放在 `assetsDir` 下，**文件名（不含扩展名）= 动画池里的名字**：
 
 - 画布 640×360（16:9），宠物脚底基线在 y=330
-- 编码：**VP9 + alpha 透明 webm**（`ffmpeg -c:v libvpx-vp9 -pix_fmt yuva420p -auto-alt-ref 0`）
-- macOS 可另备同名 `.mov`（HEVC-alpha，Safari/WebKit 兼容）
-- 想自己造素材？运行 `bun run scripts/make-demo-assets.ts` 看一个纯 ffmpeg 生成的示例
+- Windows / Linux 编码：**VP9 + alpha 透明 `.webm`**（`ffmpeg -c:v libvpx-vp9 -pix_fmt yuva420p -auto-alt-ref 0`）
+- macOS 编码：**HEVC-alpha 透明 `.mov`**（macOS WKWebView 支持 VP9 WebM 解码但会丢失 alpha 通道，因此 macOS 默认优先加载同名 `.mov`；可同时在 `assetsDir` 放齐 `<动画名>.webm` 与 `<动画名>.mov`，各平台自动选择并缺失回退）
+  - 单文件转换：`ffmpeg -c:v libvpx-vp9 -i 待机呼吸.webm -pix_fmt bgra -c:v hevc_videotoolbox -q:v 60 -alpha_quality 0.8 -tag:v hvc1 -allow_sw 1 -movflags +faststart -an 待机呼吸.mov`
+  - 整目录批量转换：`bun run convert:mov ./assets/animation`
+- 想自己造素材？运行 `bun run scripts/make-demo-assets.ts` 看一个纯 ffmpeg 生成的示例（macOS 下同时生成 `.webm` 与 `.mov`）
 
 ## 动画池结构
 
@@ -138,7 +140,7 @@ interface PetAnimations {
 
 | 函数 | 说明 |
 | --- | --- |
-| `new PetApp(options?)` | 创建应用。`{ physics, tray, taskbarWatchdog, devtools, keepAliveAfterClose }` |
+| `new PetApp(options?)` | 创建应用。`{ physics, tray, taskbarWatchdog, topmostWatchdog, alwaysOnTop, clickThrough, visibleOnAllWorkspaces, showInFullscreen, macosAccessory, devtools, keepAliveAfterClose }` |
 | `app.createPet(config)` | 创建宠物（可在 `start()` 前后调用，命令自动缓冲） |
 | `app.start()` | 启动事件循环、创建窗口与托盘 |
 | `app.quit()` | 关闭全部宠物窗口并退出 |
@@ -154,7 +156,7 @@ interface PetAnimations {
 | `pet.say(text, { duration, image, anim, facing })` | 说话气泡；`image` 支持 http(s) 或本地文件路径 |
 | `pet.clearBubble()` | 收起气泡 |
 | `pet.play(name, { facing, loop, squash, move })` | 点播动画，返回 `{ playbackId, done }`；`done` 回 `ended/failed/cancelled` |
-| `pet.playUrl(url, opts)` | 播放外部 webm 一次 |
+| `pet.playUrl(url, opts)` | 播放外部视频 URL（webm/mov）或本地动画文件一次 |
 | `pet.moveTo(x, y, { mode: 'instant'\|'spring'\|'line', duration })` | 移动到归一化坐标（0~1，多屏外接矩形） |
 | `pet.throwAt(angle, power)` | 抛掷（度，0=右、逆时针正；power 1 ≈ 1200 px/s） |
 | `pet.goHome()` | 回初始位置 |
@@ -168,6 +170,7 @@ interface PetAnimations {
 | `pet.clearStatus()` | 清除状态回随机链 |
 | `pet.setMenuItems(items)` / `addMenuItem` / `removeMenuItem` | 自定义右键菜单项（`{ id, label, group? }`） |
 | `pet.show()` / `pet.hide()` | 显示 / 隐藏窗口 |
+| `pet.setClickThrough(mode)` / `getClickThrough()` | 设置 / 查询点击穿透模式（`'auto' \| true \| false`） |
 | `pet.squash(amount?)` | Q 弹挤压反馈 |
 | `pet.playClickSound()` | 播点击音效 |
 | `pet.dispose()` | 销毁窗口与资源 |
@@ -215,8 +218,8 @@ interface PhysicsParams {
 
 | 平台 | 状态 |
 | --- | --- |
-| Windows | ✅ 完整（WebView2，任务栏看门狗，点击穿透） |
-| macOS | ✅ 可用（WebKit；建议动画用 HEVC-alpha `.mov`） |
+| Windows | ✅ 完整（WebView2，任务栏与置顶保活看门狗，点击穿透） |
+| macOS | ✅ 完整（WKWebView，自动优先 HEVC-alpha `.mov`，跨桌面 Spaces & 覆盖原生全屏，置顶保活） |
 | Linux | ✅ 可用（WebKitGTK 4.1；Wayland 下部分窗口能力受限） |
 
 ## 开发
@@ -238,7 +241,7 @@ MIT © webview-pet contributors
 <div align="center">
 
 English summary: a desktop-pet library for Node.js/Bun built on `@webviewjs/webview`.
-Transparent always-on-top pet windows, webm alpha animations, drag/throw physics,
+Transparent always-on-top pet windows, webm &amp; macOS HEVC-alpha mov animations, drag/throw physics,
 speech bubbles, sleep, locks, custom menus, multi-pet collisions — all controlled
 through plain function calls. See the API tables above.
 

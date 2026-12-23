@@ -1,5 +1,5 @@
 /**
- * PetSprite — the renderer-side pet body: dual-buffer webm playback, the random
+ * PetSprite — the renderer-side pet body: dual-buffer webm/mov playback, the random
  * animation chain, drag/throw physics, the speech bubble and the context menu.
  *
  * Coordinates: motion math runs in physical pixels (screen space); DOM layout
@@ -57,6 +57,12 @@ import {
   type MovePlan,
 } from '../shared/motion.js';
 import {
+  buildAnimationUrl,
+  getVideoExtension,
+  mimeTypeForVideoExt,
+  shouldLoadVideoViaBlob,
+} from '../shared/media.js';
+import {
   isEventAnim,
   nextStatusAnim,
   pick,
@@ -65,6 +71,7 @@ import {
   rollKind,
 } from '../shared/pickers.js';
 import type {
+  ClickThroughMode,
   DisplayGeometry,
   Facing,
   HostCommand,
@@ -129,13 +136,17 @@ export class PetSprite {
   // ── Playback ───────────────────────────────────────────────────────────────
   private front = 0;
   private gen = 0;
-  private pending: { anim: string; once: boolean; gen: number } | null = null;
+  private pending: { anim: string; url?: string; once: boolean; gen: number } | null = null;
   private pendingSquash = false;
   anim = '';
   private once = true;
   private lastSource: 'name' | 'url' = 'name';
   private playback: string | null = null;
   private frozen = false;
+  private readonly isMacWebKit: boolean;
+  private readonly blobUrls = new WeakMap<HTMLVideoElement, string>();
+  private readonly loadAborts = new WeakMap<HTMLVideoElement, AbortController>();
+  private readonly loadCleanups = new WeakMap<HTMLVideoElement, () => void>();
 
   // ── Sleep state machine ────────────────────────────────────────────────────
   sleeping = false;
@@ -228,6 +239,12 @@ export class PetSprite {
     this.videoA = document.getElementById('pet-vid-a') as HTMLVideoElement;
     this.videoB = document.getElementById('pet-vid-b') as HTMLVideoElement;
 
+    const isMac = config.platform
+      ? config.platform === 'darwin'
+      : /Mac/i.test(navigator.platform || navigator.userAgent);
+    const isWebKit = /AppleWebKit/i.test(navigator.userAgent) && !/Chrome|Chromium|Edg/i.test(navigator.userAgent);
+    this.isMacWebKit = isMac && isWebKit;
+
     this.applyLayout();
     this.bindEvents();
   }
@@ -275,6 +292,7 @@ export class PetSprite {
     this.hitEl.addEventListener('click', (e) => this.onClick(e));
     window.addEventListener('contextmenu', (e) => this.onContextMenu(e));
     window.addEventListener('blur', () => this.onWindowBlur());
+    window.addEventListener('beforeunload', () => this.dispose());
   }
 
   // ── Bridge helpers ─────────────────────────────────────────────────────────
@@ -419,6 +437,50 @@ export class PetSprite {
 
   // ── Playback engine ────────────────────────────────────────────────────────
 
+  /** Resolve an animation pool name to its asset URL (e.g. `.mov` on macOS). */
+  private resolveAnimationUrl(name: string): string {
+    return buildAnimationUrl(this.config.assetBase, name, this.config.assetMap, this.config.defaultExt);
+  }
+
+  private clearLoadState(el: HTMLVideoElement): void {
+    const abort = this.loadAborts.get(el);
+    if (abort) {
+      abort.abort();
+      this.loadAborts.delete(el);
+    }
+    const cleanup = this.loadCleanups.get(el);
+    if (cleanup) {
+      cleanup();
+      this.loadCleanups.delete(el);
+    }
+  }
+
+  private setVideoSource(el: HTMLVideoElement, src: string, nextBlobUrl: string | null): void {
+    el.src = src;
+    const prevBlob = this.blobUrls.get(el);
+    if (nextBlobUrl) {
+      this.blobUrls.set(el, nextBlobUrl);
+    } else {
+      this.blobUrls.delete(el);
+    }
+    if (prevBlob && prevBlob !== nextBlobUrl) {
+      URL.revokeObjectURL(prevBlob);
+    }
+  }
+
+  /** Release active Blob URLs and in-flight fetches. */
+  dispose(): void {
+    for (const el of [this.videoA, this.videoB]) {
+      if (!el) continue;
+      this.clearLoadState(el);
+      const blob = this.blobUrls.get(el);
+      if (blob) {
+        URL.revokeObjectURL(blob);
+        this.blobUrls.delete(el);
+      }
+    }
+  }
+
   /**
    * Dual-buffer source switch with crossfade. `next` is a pool name (served
    * from the asset base) unless `url` is set. `once=false` loops forever.
@@ -426,7 +488,7 @@ export class PetSprite {
   switchTo(next: string, nextOnce: boolean, playbackId?: string | null, url?: string): void {
     if (!next) return;
     const pending = this.pending;
-    if (pending && pending.anim === next && pending.once === nextOnce) {
+    if (pending && pending.anim === next && pending.url === url && pending.once === nextOnce) {
       // Same target already loading: keep the squash feedback alive.
       if (this.pendingSquash) {
         this.pendingSquash = false;
@@ -439,14 +501,16 @@ export class PetSprite {
       return;
     }
     const gen = ++this.gen;
-    this.pending = { anim: next, once: nextOnce, gen };
+    this.pending = { anim: next, url, once: nextOnce, gen };
     const el = this.front === 0 ? this.videoB : this.videoA;
     this.lastSource = url ? 'url' : 'name';
-    el.src = url || this.config.assetBase + encodeURIComponent(next) + '.webm';
+    const targetUrl = url || this.resolveAnimationUrl(next);
     el.loop = !nextOnce;
     el.muted = true;
     el.autoplay = true;
     el.onended = nextOnce ? () => this.handleEnded() : null;
+
+    this.clearLoadState(el);
     const loadGuard = (why: string, reason: string) => {
       if (!this.pending || this.pending.gen !== gen) return;
       this.pending = null;
@@ -457,47 +521,104 @@ export class PetSprite {
       }
     };
     const loadTimer = window.setTimeout(() => loadGuard('10s timeout', 'asset-load'), ASSET_LOAD_TIMEOUT_MS);
-    el.onerror = () => {
-      window.clearTimeout(loadTimer);
-      loadGuard('video error', 'decode-error');
-    };
-    el.load();
-    const onReady = () => {
-      el.removeEventListener('loadeddata', onReady);
-      window.clearTimeout(loadTimer);
-      el.onerror = null;
-      if (this.pending && this.pending.gen !== gen) return;
-      const old = this.front === 0 ? this.videoA : this.videoB;
-      el.classList.add('is-front');
-      if (old && old !== el) {
-        old.classList.remove('is-front');
-        old.onended = null;
-        old.pause();
-        if (this.playback && this.playback !== playbackId) {
-          this.emit('playback', { playbackId: this.playback, status: 'cancelled', reason: 'superseded' });
+
+    const commitSource = (src: string, nextBlobUrl: string | null) => {
+      if (!this.pending || this.pending.gen !== gen) {
+        if (nextBlobUrl) URL.revokeObjectURL(nextBlobUrl);
+        return;
+      }
+      const onReady = () => {
+        el.removeEventListener('loadeddata', onReady);
+        window.clearTimeout(loadTimer);
+        el.onerror = null;
+        this.loadCleanups.delete(el);
+        if (!this.pending || this.pending.gen !== gen) return;
+        const old = this.front === 0 ? this.videoA : this.videoB;
+        el.classList.add('is-front');
+        if (old && old !== el) {
+          old.classList.remove('is-front');
+          old.onended = null;
+          old.pause();
+          if (this.playback && this.playback !== playbackId) {
+            this.emit('playback', { playbackId: this.playback, status: 'cancelled', reason: 'superseded' });
+          }
         }
-      }
-      this.front = this.front === 0 ? 1 : 0;
-      this.pending = null;
-      this.playback = playbackId || null;
-      el.style.transform = this._facing === 'right' ? 'scaleX(-1)' : '';
-      el.play()
-        .then(() => {
+        this.front = this.front === 0 ? 1 : 0;
+        this.pending = null;
+        this.playback = playbackId || null;
+        el.style.transform = this._facing === 'right' ? 'scaleX(-1)' : '';
+        if (this.frozen) {
+          el.pause();
           if (playbackId) this.emit('playback', { playbackId, status: 'playing' });
-        })
-        .catch(() => {
-          if (!playbackId) return;
-          if (this.playback === playbackId) this.playback = null;
-          this.emit('playback', { playbackId, status: 'failed', reason: 'play-rejected' });
-        });
-      if (this.pendingSquash) {
-        this.pendingSquash = false;
-        this.startSquash(el);
+        } else {
+          el.play()
+            .then(() => {
+              if (playbackId) this.emit('playback', { playbackId, status: 'playing' });
+            })
+            .catch(() => {
+              if (!playbackId) return;
+              if (this.playback === playbackId) this.playback = null;
+              this.emit('playback', { playbackId, status: 'failed', reason: 'play-rejected' });
+            });
+        }
+        if (this.pendingSquash) {
+          this.pendingSquash = false;
+          this.startSquash(el);
+        }
+        if (this.pendingMove) this.startMoveDrive(el);
+      };
+      const onError = () => {
+        window.clearTimeout(loadTimer);
+        this.loadCleanups.delete(el);
+        loadGuard('video error', 'decode-error');
+      };
+      this.loadCleanups.set(el, () => {
+        el.removeEventListener('loadeddata', onReady);
+        el.onerror = null;
+        window.clearTimeout(loadTimer);
+      });
+      el.onerror = onError;
+      el.addEventListener('loadeddata', onReady);
+      this.setVideoSource(el, src, nextBlobUrl);
+      el.load();
+      if (!nextBlobUrl && el.readyState >= 2 && Boolean(el.currentSrc) && el.currentSrc === el.src) {
+        onReady();
       }
-      if (this.pendingMove) this.startMoveDrive(el);
     };
-    el.addEventListener('loadeddata', onReady);
-    if (el.readyState >= 2) onReady();
+
+    // macOS WKWebView stalls when AVFoundation loads `.mov`/`.mp4` directly over
+    // custom `pet://` protocol; fetch once and play via Blob URL so alpha and
+    // load speed work reliably.
+    if (shouldLoadVideoViaBlob(targetUrl, window.location.href, this.isMacWebKit)) {
+      const controller = new AbortController();
+      this.loadAborts.set(el, controller);
+      fetch(targetUrl, { signal: controller.signal })
+        .then(async (resp) => {
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          const raw = await resp.blob();
+          if (!this.pending || this.pending.gen !== gen) return;
+          const headerType = resp.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+          const ext = getVideoExtension(targetUrl);
+          const mime =
+            headerType && headerType.startsWith('video/')
+              ? headerType
+              : ext
+                ? mimeTypeForVideoExt(ext)
+                : 'video/quicktime';
+          const objectUrl = URL.createObjectURL(new Blob([raw], { type: mime }));
+          this.loadAborts.delete(el);
+          commitSource(objectUrl, objectUrl);
+        })
+        .catch((err) => {
+          this.loadAborts.delete(el);
+          if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') return;
+          window.clearTimeout(loadTimer);
+          loadGuard('fetch error: ' + String((err as { message?: string })?.message ?? err), 'decode-error');
+        });
+      return;
+    }
+
+    commitSource(targetUrl, null);
   }
 
   playOnce(name: string, playbackId?: string | null, url?: string): void {
@@ -1675,9 +1796,27 @@ export class PetSprite {
       case 'status-clear':
         this.clearStatus();
         return;
+      case 'click-through':
+        this.applyClickThrough(cmd.mode);
+        return;
       case 'sound':
         this.playClickSound();
         return;
+    }
+  }
+
+  private applyClickThrough(mode: ClickThroughMode): void {
+    (this.config as { clickThrough?: ClickThroughMode }).clickThrough = mode;
+    if (mode === true) {
+      this.closeMenu();
+      if (this.dragState.active) {
+        this.dragState.active = false;
+        this.dragState.dragging = false;
+        this.hitEl.classList.remove('dragging');
+        this.stage.classList.remove('is-held');
+        this.stopDragFollow();
+        this.syncInputBusy();
+      }
     }
   }
 

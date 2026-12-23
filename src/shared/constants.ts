@@ -169,5 +169,63 @@ export const POSE_REPORT_MS = 400;
 /** Re-assert skip-taskbar at this interval (ms); explorer rebuilds resurrect it. */
 export const TASKBAR_WATCHDOG_MS = 3000;
 
-/** Default topmost re-assert interval (ms); disabled unless enabled in options. */
+/** Default topmost re-assert interval (ms); enabled by default on macOS & Windows. */
 export const TOPMOST_WATCHDOG_MS = 10_000;
+
+// ── macOS window behavior flags ──────────────────────────────────────────────
+
+/** NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0): visible across all macOS Spaces. */
+export const MACOS_CB_CAN_JOIN_ALL_SPACES = 1 << 0;
+
+/** NSWindowCollectionBehaviorStationary (1 << 4): Mission Control does not shift the window. */
+export const MACOS_CB_STATIONARY = 1 << 4;
+
+/** NSWindowCollectionBehaviorIgnoresCycle (1 << 6): exclude from Cmd+` window cycling. */
+export const MACOS_CB_IGNORES_CYCLE = 1 << 6;
+
+/** NSWindowCollectionBehaviorFullScreenAuxiliary (1 << 8): float above native fullscreen apps. */
+export const MACOS_CB_FULL_SCREEN_AUXILIARY = 1 << 8;
+
+/**
+ * NSWindowCollectionBehavior bitmask for an always-on-top desktop pet on macOS:
+ * canJoinAllSpaces | stationary | ignoresCycle | fullScreenAuxiliary.
+ */
+export const MACOS_PET_COLLECTION_BEHAVIOR =
+  MACOS_CB_CAN_JOIN_ALL_SPACES |
+  MACOS_CB_STATIONARY |
+  MACOS_CB_IGNORES_CYCLE |
+  MACOS_CB_FULL_SCREEN_AUXILIARY;
+
+/** NSApplicationActivationPolicyAccessory (1): hide Dock icon and allow fullscreen auxiliary overlay. */
+export const MACOS_ACTIVATION_POLICY_ACCESSORY = 1;
+
+/**
+ * NSWindowLevel used for always-on-top pet windows on macOS.
+ * Matches Tao's always-on-top level (above normal 0 and standard floating 3, below menu bar 24/25).
+ */
+export const MACOS_PET_WINDOW_LEVEL = 5;
+
+export interface MacOSCollectionBehaviorOptions {
+  /** Join all virtual desktops / Spaces. Default true. */
+  visibleOnAllWorkspaces?: boolean;
+  /** Allow floating over native fullscreen apps. Default true. */
+  showInFullscreen?: boolean;
+  /** Exclude the pet window from Cmd+` window cycling. Default true. */
+  ignoreWindowCycle?: boolean;
+  /** Prevent Mission Control from moving the pet window when switching Spaces. Default true. */
+  stationary?: boolean;
+}
+
+/** Compute the `NSWindowCollectionBehavior` bitmask for a macOS pet window. */
+export function buildMacOSCollectionBehavior(opts: MacOSCollectionBehaviorOptions = {}): number {
+  const visibleOnAllWorkspaces = opts.visibleOnAllWorkspaces ?? true;
+  const showInFullscreen = opts.showInFullscreen ?? true;
+  const ignoreWindowCycle = opts.ignoreWindowCycle ?? true;
+  const stationary = opts.stationary ?? true;
+  let flags = 0;
+  if (visibleOnAllWorkspaces) flags |= MACOS_CB_CAN_JOIN_ALL_SPACES;
+  if (visibleOnAllWorkspaces && stationary) flags |= MACOS_CB_STATIONARY;
+  if (ignoreWindowCycle) flags |= MACOS_CB_IGNORES_CYCLE;
+  if (showInFullscreen) flags |= MACOS_CB_FULL_SCREEN_AUXILIARY;
+  return flags;
+}

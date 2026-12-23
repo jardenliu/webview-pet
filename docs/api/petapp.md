@@ -12,11 +12,17 @@ const app = new PetApp(options?);
 
 ```ts
 interface PetAppOptions {
-  physics?: Partial<PhysicsParams>;  // 全局默认物理参数
-  tray?: TrayOptions;                // 托盘图标与菜单，省略则无托盘
-  taskbarWatchdog?: boolean;         // Windows：周期性重申跳过任务栏
-  devtools?: boolean;                // 打开 webview devtools
-  keepAliveAfterClose?: boolean;     // 全部窗口关闭后保持进程（默认 false）
+  physics?: Partial<PhysicsParams>;        // 全局默认物理参数
+  tray?: TrayOptions;                      // 托盘图标与菜单，省略则无托盘
+  taskbarWatchdog?: boolean;               // Windows：周期性重申跳过任务栏（默认 true）
+  topmostWatchdog?: boolean | number;      // 周期性重申置顶（true=10s，数字=间隔 ms，false 关闭；macOS/Windows 默认 true，Linux 默认 false）
+  alwaysOnTop?: boolean;                   // 窗口置顶（默认 true）
+  clickThrough?: boolean | 'auto';         // 点击穿透策略（'auto'=透明区穿透，true=整窗穿透，false=不穿透直接接收点击；默认 'auto'）
+  visibleOnAllWorkspaces?: boolean;        // 跨虚拟桌面 / Spaces 显示（默认 true）
+  showInFullscreen?: boolean;              // macOS：覆盖在原生全屏应用之上（默认 true）
+  macosAccessory?: boolean;                // macOS：Accessory 策略，隐藏 Dock 图标并支持覆盖全屏（默认 true）
+  devtools?: boolean;                      // 打开 webview devtools
+  keepAliveAfterClose?: boolean;           // 全部窗口关闭后保持进程（默认 false）
 }
 ```
 

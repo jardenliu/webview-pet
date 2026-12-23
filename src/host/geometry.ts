@@ -151,12 +151,21 @@ export const buildRendererConfig = (o: {
   bubble: { durationMs: number; maxWidthRatio: number };
   sleepTexts: RendererConfig['sleepTexts'];
   hoverReleaseMs: number;
+  clickThrough?: RendererConfig['clickThrough'];
+  platform?: string;
+  preferredFormat?: RendererConfig['preferredFormat'];
+  defaultExt?: RendererConfig['defaultExt'];
+  assetMap?: RendererConfig['assetMap'];
 }): RendererConfig => ({
   petId: o.petId,
   petName: o.petName,
   size: o.size,
   physics: o.physics,
   assetBase: 'anim/',
+  platform: o.platform,
+  preferredFormat: o.preferredFormat,
+  defaultExt: o.defaultExt,
+  assetMap: o.assetMap,
   animations: o.animations,
   animationWeights: o.animationWeights,
   hitBox: o.hitBox ?? DEFAULT_HIT_BOX,
@@ -177,6 +186,7 @@ export const buildRendererConfig = (o: {
   home: o.home,
   geometry: o.geometry,
   hoverReleaseMs: o.hoverReleaseMs,
+  clickThrough: o.clickThrough,
 });
 
 /** Scale a reference-scaled tuning value (like move distances) to pet size. */

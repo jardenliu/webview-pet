@@ -4,7 +4,7 @@ layout: home
 hero:
   name: webview-pet
   text: 给你的应用一只桌面宠物
-  tagline: 透明置顶气泡窗 · webm 透明动画 · 拖拽抛掷物理 · 睡觉 · 多宠物 — 全部由纯函数 API 驱动，零 Electron。
+  tagline: 透明置顶气泡窗 · webm / macOS mov 透明动画 · 拖拽抛掷物理 · 睡觉 · 多宠物 — 全部由纯函数 API 驱动，零 Electron。
   actions:
     - theme: brand
       text: 快速开始
@@ -22,7 +22,7 @@ features:
     details: pet.say() 文字 / 配图气泡，自动排优先级、限时消失、支持联动动画旁白。
   - icon: 🎬
     title: 动画池播放
-    details: VP9-alpha webm 双缓冲交叉淡入。待机 / 转向 / 拖拽 / 点击 / 漫游 / 事件 / 睡觉全链动画池。
+    details: 透明视频双缓冲交叉淡入（Windows/Linux 用 VP9-alpha webm，macOS 自动兼容 HEVC-alpha mov）。待机 / 转向 / 拖拽 / 点击 / 漫游 / 事件 / 睡觉全链动画池。
   - icon: 🖱️
     title: 拖拽手感
     details: 过阻尼弹簧跟手、甩抛初速估算、弹弓（双击后拉）、落地 Q 弹，全都有。
@@ -68,7 +68,7 @@ const app = new PetApp();
 const pet = app.createPet({
   id: 'bean',
   name: '小蓝豆',
-  assetsDir: './assets/animation', // <动画名>.webm 素材目录
+  assetsDir: './assets/animation', // <动画名>.webm / .mov 素材目录
   animations: {
     idle: ['待机呼吸'],
     clicks: ['点击开心'],
@@ -86,9 +86,18 @@ pet.say('你好呀~', { duration: 4000 });
 ```
 
 <div class="demo-strip">
-  <video src="./待机呼吸.webm" autoplay loop muted playsinline></video>
-  <video src="./点击开心.webm" autoplay loop muted playsinline></video>
-  <video src="./走路.webm" autoplay loop muted playsinline></video>
+  <video autoplay loop muted playsinline>
+    <source src="./待机呼吸.mov" type='video/quicktime; codecs="hvc1"' />
+    <source src="./待机呼吸.webm" type="video/webm" />
+  </video>
+  <video autoplay loop muted playsinline>
+    <source src="./点击开心.mov" type='video/quicktime; codecs="hvc1"' />
+    <source src="./点击开心.webm" type="video/webm" />
+  </video>
+  <video autoplay loop muted playsinline>
+    <source src="./走路.mov" type='video/quicktime; codecs="hvc1"' />
+    <source src="./走路.webm" type="video/webm" />
+  </video>
 </div>
 
 <style>
