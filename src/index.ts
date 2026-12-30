@@ -60,6 +60,7 @@ export {
 } from './host/pet.js';
 export type { PetWindow, FlightState } from './host/pet-window.js';
 export {
+  applyScreenWorkAreaToMonitors,
   buildGeometry,
   buildRendererConfig,
   computeHome,

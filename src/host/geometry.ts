@@ -16,6 +16,7 @@ import type {
   PetPositionSpec,
   RendererConfig,
   Rect,
+  ScreenWorkArea,
 } from '../shared/types.js';
 import { getMacOSScreenInsets, isMacOSLogicalCoordinateAvailable } from './macos-window.js';
 
@@ -393,3 +394,61 @@ export const buildRendererConfig = (o: {
 
 /** Scale a reference-scaled tuning value (like move distances) to pet size. */
 export const scaleByPetSize = (value: number, size: number): number => (value * size) / PET_SIZE_REF;
+
+/**
+ * Compute updated monitor descriptors after applying a renderer-reported `ScreenWorkArea`
+ * to the monitor containing `(workArea.winX, workArea.winY)` (falling back to `primaryIndex`).
+ * Returns `null` if the work area is invalid, does not overlap the matched monitor,
+ * or leaves insets unchanged.
+ */
+export const applyScreenWorkAreaToMonitors = (
+  monitors: MonitorLike[],
+  workArea: ScreenWorkArea,
+  primaryIndex = 0,
+): MonitorLike[] | null => {
+  const x = Number(workArea.x);
+  const y = Number(workArea.y);
+  const width = Number(workArea.width);
+  const height = Number(workArea.height);
+  const winX = Number(workArea.winX);
+  const winY = Number(workArea.winY);
+  if (![x, y, width, height, winX, winY].every(Number.isFinite) || width <= 0 || height <= 0) {
+    return null;
+  }
+
+  const next = monitors.map((m) => ({
+    ...m,
+    position: { ...m.position },
+    size: { ...m.size },
+    insets: m.insets ? { ...m.insets } : undefined,
+  }));
+  let idx = next.findIndex(
+    (m) =>
+      winX >= m.position.x - 2 &&
+      winX < m.position.x + m.size.width + 2 &&
+      winY >= m.position.y - 2 &&
+      winY < m.position.y + m.size.height + 2,
+  );
+  if (idx < 0) idx = primaryIndex;
+  const target = next[idx];
+  if (!target) return null;
+
+  // Verify the reported work area overlaps this monitor before computing insets.
+  const overlapsX = x + width > target.position.x && x < target.position.x + target.size.width;
+  const overlapsY = y + height > target.position.y && y < target.position.y + target.size.height;
+  if (!overlapsX || !overlapsY) return null;
+
+  const left = Math.max(0, Math.round(x - target.position.x));
+  const top = Math.max(0, Math.round(y - target.position.y));
+  const right = Math.max(0, Math.round(target.position.x + target.size.width - (x + width)));
+  const bottom = Math.max(0, Math.round(target.position.y + target.size.height - (y + height)));
+
+  const prev = target.insets;
+  if (prev && prev.left === left && prev.top === top && prev.right === right && prev.bottom === bottom) {
+    return null;
+  }
+  if (left === 0 && top === 0 && right === 0 && bottom === 0 && !prev) return null;
+
+  target.insets = { left, top, right, bottom };
+  return next;
+};

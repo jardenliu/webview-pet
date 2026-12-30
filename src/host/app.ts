@@ -2,17 +2,44 @@
  * PetApp — application-level runtime: the native event loop, pet windows,
  * tray, display watching and the multi-pet collision broker.
  */
-import { Application as NativeApplication, Notification, type TrayIcon, type BrowserWindow as NativeBrowserWindow } from '@webviewjs/webview';
+import type {
+  Application as NativeApplication,
+  Notification as NativeNotification,
+  TrayIcon,
+  BrowserWindow as NativeBrowserWindow,
+} from '@webviewjs/webview';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { normalizeClickThroughMode } from '../shared/click-through.js';
 import { bodyPixelBox, collidePet, rectsOverlap } from '../shared/physics.js';
 import type { ClickThroughMode, MenuItemSpec, PetConfig, PhysicsParams, Rect, ScreenWorkArea, ThrowSensitivity } from '../shared/types.js';
-import { buildRendererConfig, computeWindowMetrics, resolveMonitorsForPlatform, type MonitorLike } from './geometry.js';
+import {
+  applyScreenWorkAreaToMonitors,
+  buildRendererConfig,
+  computeWindowMetrics,
+  resolveMonitorsForPlatform,
+  type MonitorLike,
+} from './geometry.js';
 import { configureMacOSApplication, initMacOSWindowBridge } from './macos-window.js';
 import { Pet } from './pet.js';
 import { PetWindow, type FlightState } from './pet-window.js';
 import type { AssetContext } from './assets.js';
+
+type NativeWebviewModule = {
+  Application: typeof NativeApplication;
+  Notification: typeof NativeNotification;
+};
+
+let cachedNativeWebview: NativeWebviewModule | null = null;
+
+function getNativeWebview(): NativeWebviewModule {
+  if (!cachedNativeWebview) {
+    const req = createRequire(import.meta.url);
+    cachedNativeWebview = req('@webviewjs/webview') as NativeWebviewModule;
+  }
+  return cachedNativeWebview;
+}
 
 export interface TrayOptions {
   /** Path to a PNG/ICO icon file, or raw image bytes. */
@@ -101,7 +128,8 @@ export class PetApp {
 
   constructor(options: PetAppOptions = {}) {
     this.options = options;
-    this.app = new NativeApplication();
+    const { Application: NativeApplicationCtor } = getNativeWebview();
+    this.app = new NativeApplicationCtor();
     this.app.on('custom-menu-click', (e) => this.handleTrayMenu(e.customMenuEvent?.id ?? ''));
     this.app.on('application-close-requested', () => this.quit());
   }
@@ -251,48 +279,8 @@ export class PetApp {
    * physics bounds, and context menus stay inside the visible work area.
    */
   private applyScreenWorkArea(pet: Pet, workArea: ScreenWorkArea): void {
-    const x = Number(workArea.x);
-    const y = Number(workArea.y);
-    const width = Number(workArea.width);
-    const height = Number(workArea.height);
-    const winX = Number(workArea.winX);
-    const winY = Number(workArea.winY);
-    if (![x, y, width, height, winX, winY].every(Number.isFinite) || width <= 0 || height <= 0) return;
-
-    const monitors = this.getMonitors().map((m) => ({
-      ...m,
-      position: { ...m.position },
-      size: { ...m.size },
-      insets: m.insets ? { ...m.insets } : undefined,
-    }));
-    let idx = monitors.findIndex(
-      (m) =>
-        winX >= m.position.x - 2 &&
-        winX < m.position.x + m.size.width + 2 &&
-        winY >= m.position.y - 2 &&
-        winY < m.position.y + m.size.height + 2,
-    );
-    if (idx < 0) idx = this.primaryIndexCache;
-    const target = monitors[idx];
-    if (!target) return;
-
-    // Verify the reported work area overlaps this monitor before computing insets.
-    const overlapsX = x + width > target.position.x && x < target.position.x + target.size.width;
-    const overlapsY = y + height > target.position.y && y < target.position.y + target.size.height;
-    if (!overlapsX || !overlapsY) return;
-
-    const left = Math.max(0, Math.round(x - target.position.x));
-    const top = Math.max(0, Math.round(y - target.position.y));
-    const right = Math.max(0, Math.round(target.position.x + target.size.width - (x + width)));
-    const bottom = Math.max(0, Math.round(target.position.y + target.size.height - (y + height)));
-
-    const prev = target.insets;
-    if (prev && prev.left === left && prev.top === top && prev.right === right && prev.bottom === bottom) {
-      return;
-    }
-    if (left === 0 && top === 0 && right === 0 && bottom === 0 && !prev) return;
-
-    target.insets = { left, top, right, bottom };
+    const monitors = applyScreenWorkAreaToMonitors(this.getMonitors(), workArea, this.primaryIndexCache);
+    if (!monitors) return;
     this.monitorsCache = monitors;
 
     const wasAtHome =
@@ -399,7 +387,8 @@ export class PetApp {
   /** Send a system notification (title + body). */
   notify(title: string, body = ''): void {
     try {
-      new Notification(title, { body });
+      const { Notification: NativeNotificationCtor } = getNativeWebview();
+      new NativeNotificationCtor(title, { body });
     } catch {
       /* notifications unsupported */
     }

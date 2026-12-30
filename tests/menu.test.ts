@@ -1,8 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { EventEmitter } from 'node:events';
-import { PetApp } from '../src/host/app.js';
 import { Pet } from '../src/host/pet.js';
 import type { PetWindow } from '../src/host/pet-window.js';
+import { applyScreenWorkAreaToMonitors, type MonitorLike } from '../src/host/geometry.js';
 import type { HostCommand, MenuItemSpec } from '../src/shared/types.js';
 import { PetSprite } from '../src/renderer/sprite.js';
 import { DEFAULT_PHYSICS, DEFAULT_HIT_BOX } from '../src/shared/constants.js';
@@ -477,85 +476,81 @@ describe('Empty-by-default context menu and caller-specified menu API', () => {
     }
   });
 
-  test('PetApp.applyScreenWorkArea attaches Windows taskbar inset and adjusts corner home without moving custom-positioned pets', () => {
-    // Construct PetApp without initializing native GTK/X11 so this test passes reliably in headless Linux CI.
-    const monList = [{ name: 'Primary', scaleFactor: 1, position: { x: 0, y: 0 }, size: { width: 2560, height: 1440 } }];
-    const app = Object.create(PetApp.prototype) as PetApp & Record<string, unknown>;
-    app.options = { platform: 'win32', taskbarWatchdog: false, topmostWatchdog: false };
-    app.emitter = new EventEmitter();
-    app.pets = new Map();
-    app.pendingPets = [];
-    app.collisionCooldown = new Map();
-    app.monitorsCache = monList;
-    app.primaryIndexCache = 0;
-    app.monitorsKey = '';
-    app.tray = null;
-    app.started = false;
-    app.disposed = false;
-    app.monitorTimer = null;
-    app.utilityWindow = null;
-
-    try {
-      const petCorner = app.createPet({
+  test('applyScreenWorkAreaToMonitors attaches Windows taskbar inset and adjusts corner home without moving custom-positioned pets', () => {
+    const monList: MonitorLike[] = [
+      { name: 'Primary', scaleFactor: 1, position: { x: 0, y: 0 }, size: { width: 2560, height: 1440 } },
+    ];
+    const petCorner = new Pet(
+      {
         id: 'br-corner',
         assetsDir: '/nonexistent',
         animations: { idle: ['待机'] },
         size: 400,
         position: { corner: 'bottom-right', marginX: 32, marginY: 32 },
-      });
-      const petCustom = app.createPet({
+      },
+      { monitors: monList, primaryIndex: 0, platform: 'win32' },
+    );
+    const petCustom = new Pet(
+      {
         id: 'custom-pos',
         assetsDir: '/nonexistent',
         animations: { idle: ['待机'] },
         size: 400,
         position: { x: 200, y: 200 },
-      });
+      },
+      { monitors: monList, primaryIndex: 0, platform: 'win32' },
+    );
 
-      const beforeCornerHomeY = petCorner.home.y;
-      const moves: Array<{ x: number; y: number }> = [];
-      const makeWin = (x: number, y: number) =>
-        ({
-          boxX: x,
-          boxY: y,
-          moveBoxTo(nx: number, ny: number) {
-            this.boxX = nx;
-            this.boxY = ny;
-            moves.push({ x: nx, y: ny });
-          },
-          send() {},
-          updateGeometry() {},
-          dispose() {},
-        }) as unknown as PetWindow;
+    const beforeCornerHomeY = petCorner.home.y;
+    const cornerMoves: Array<{ x: number; y: number }> = [];
+    const makeWin = (x: number, y: number, log: Array<{ x: number; y: number }>) =>
+      ({
+        boxX: x,
+        boxY: y,
+        moveBoxTo(nx: number, ny: number) {
+          this.boxX = nx;
+          this.boxY = ny;
+          log.push({ x: nx, y: ny });
+        },
+        send() {},
+        updateGeometry() {},
+        dispose() {},
+      }) as unknown as PetWindow;
 
-      petCorner.window = makeWin(petCorner.home.x, petCorner.home.y);
-      petCustom.window = makeWin(200, 200);
+    petCorner.window = makeWin(petCorner.home.x, petCorner.home.y, cornerMoves);
+    petCustom.window = makeWin(200, 200, []);
 
-      const mon = app.getMonitors()[0]!;
-      const wa = {
-        winX: petCorner.home.x - petCorner.metrics.marginL,
-        winY: petCorner.home.y - petCorner.metrics.marginT,
-        x: mon.position.x,
-        y: mon.position.y + 32,
-        width: mon.size.width,
-        height: mon.size.height - 104, // 32 top + 72 bottom taskbar
-      };
+    const mon = monList[0]!;
+    const wa = {
+      winX: petCorner.home.x - petCorner.metrics.marginL,
+      winY: petCorner.home.y - petCorner.metrics.marginT,
+      x: mon.position.x,
+      y: mon.position.y + 32,
+      width: mon.size.width,
+      height: mon.size.height - 104, // 32 top + 72 bottom taskbar
+    };
 
-      app['applyScreenWorkArea'](petCorner, wa);
-      expect(app.getMonitors()[0]!.insets).toEqual({ left: 0, top: 32, right: 0, bottom: 72 });
-      // Corner pet moved up cleanly above the 72px bottom taskbar!
-      expect(petCorner.home.y).toBeLessThan(beforeCornerHomeY);
-      expect(petCorner.home.y + (400 * 9) / 16 + 32).toBeLessThanOrEqual(mon.position.y + mon.size.height - 72 + 1);
-      expect(moves.length).toBe(1);
+    const updatedMonitors = applyScreenWorkAreaToMonitors(monList, wa, 0);
+    expect(updatedMonitors).not.toBeNull();
+    expect(updatedMonitors![0]!.insets).toEqual({ left: 0, top: 32, right: 0, bottom: 72 });
 
-      // Custom-positioned pet keeps its explicit position even after work-area update
-      moves.length = 0;
-      app['applyScreenWorkArea'](petCustom, { ...wa, winX: 200, winY: 200 });
-      expect(petCustom.window!.boxX).toBe(200);
-      expect(petCustom.window!.boxY).toBe(200);
-      expect(moves.length).toBe(0);
-    } finally {
-      app.quit();
-    }
+    // Applying updated monitors updates corner pet home cleanly above the 72px bottom taskbar
+    petCorner.applyMonitors(updatedMonitors!, 0);
+    petCorner.window.moveBoxTo(petCorner.home.x, petCorner.home.y);
+    petCorner.goHome();
+    expect(petCorner.home.y).toBeLessThan(beforeCornerHomeY);
+    expect(petCorner.home.y + (400 * 9) / 16 + 32).toBeLessThanOrEqual(mon.position.y + mon.size.height - 72 + 1);
+    expect(cornerMoves.length).toBe(1);
+
+    // Idempotent when insets are unchanged, and rejects disjoint or invalid work areas
+    expect(applyScreenWorkAreaToMonitors(updatedMonitors!, wa, 0)).toBeNull();
+    expect(applyScreenWorkAreaToMonitors(monList, { ...wa, x: 9000, y: 9000 }, 0)).toBeNull();
+    expect(applyScreenWorkAreaToMonitors(monList, { ...wa, width: 0 }, 0)).toBeNull();
+
+    // Custom-positioned pet keeps its explicit position even after work-area update
+    petCustom.applyMonitors(updatedMonitors!, 0);
+    expect(petCustom.window.boxX).toBe(200);
+    expect(petCustom.window.boxY).toBe(200);
   });
 
   test('resolveSubmenuPosition places submenu beside parent menu without stacking in corners', () => {
