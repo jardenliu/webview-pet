@@ -160,9 +160,11 @@ body {
   font-size: 10px;
 }
 
-/* Cascading submenu */
+/* Cascading submenu — anchored to the viewport (appended to <body>) so it
+   never lands inside a menu's scrollable area (which would raise phantom
+   scrollbars on the parent menu). */
 .pet-submenu {
-  position: absolute;
+  position: fixed;
   display: none;
   min-width: 150px;
   padding: 6px;

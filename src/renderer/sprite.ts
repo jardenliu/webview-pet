@@ -1855,11 +1855,20 @@ export class PetSprite {
         sub = document.createElement('div');
         sub.className = 'pet-submenu is-open';
         for (const child of node.children!) sub.appendChild(this.renderMenuNode(child, sub));
-        container.appendChild(sub);
+        // 子菜单挂 body、视口坐标定位：塞进父菜单容器会被其滚动区计入宽度，
+        // 在父菜单底部冒出横向滚动条。右放不下翻左侧，纵向夹进窗口。
+        document.body.appendChild(sub);
         const r = el.getBoundingClientRect();
         const cr = container.getBoundingClientRect();
-        sub.style.left = cr.width - 6 + 'px';
-        sub.style.top = r.top - cr.top - 6 + 'px';
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const sr = sub.getBoundingClientRect();
+        let x = cr.right - 6;
+        if (x + sr.width > vw - 4) x = cr.left - sr.width + 6;
+        x = Math.max(4, Math.min(x, vw - sr.width - 4));
+        const y = Math.max(4, Math.min(r.top - 6, vh - sr.height - 4));
+        sub.style.left = x + 'px';
+        sub.style.top = y + 'px';
         this.syncInputRegions();
       });
       el.addEventListener('mouseleave', (e) => {
