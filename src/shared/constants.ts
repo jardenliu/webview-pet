@@ -135,6 +135,18 @@ export const DRAG_THRESHOLD = 5;
 /** Flight report throttle for cross-pet collisions (ms). */
 export const FLIGHT_REPORT_MS = 30;
 
+/** Horizontal speed threshold (px/s) for turning the pet to face its travel direction. */
+export const THROW_FACE_SPEED = 40;
+
+/** Speed below which a thrown pet's body tilt smoothly returns to upright (px/s). */
+export const THROW_TILT_DEAD_ZONE = 120;
+
+/** Speed at which a thrown pet's head tilt reaches full angle (px/s). */
+export const THROW_TILT_FULL_SPEED = 450;
+
+/** Maximum body lean angle in degrees during throw/bounce (head toward travel direction). */
+export const THROW_MAX_TILT_DEG = 75;
+
 /** Click sound throttle (ms). */
 export const CLICK_SOUND_MS = 100;
 

@@ -46,6 +46,7 @@ import {
   throwFrame,
   throwSpace,
   throwVelocity,
+  throwVisualPose,
   trimTrail,
   type DragSample,
   type Rect,
@@ -129,6 +130,7 @@ export class PetSprite {
   readonly hitRect: { x: number; y: number; w: number; h: number };
   readonly sideAllow: number;
   readonly topAllow: number;
+  throwAcrossScreens: boolean;
   logicalSpace: boolean;
   motionScale: number;
 
@@ -177,6 +179,9 @@ export class PetSprite {
   private throwRef = 0;
   private throwToken = 0;
   throwState: ThrowState | null = null;
+  private throwTiltDeg = 0;
+  private tiltSettleRef = 0;
+  private tiltSettleToken = 0;
   private posFollowRef = 0;
   private posFollowToken = 0;
   private squashRef = 0;
@@ -236,6 +241,7 @@ export class PetSprite {
     };
     this.sideAllow = (hb.x0 / CANVAS_W) * this.size;
     this.topAllow = config.window.topAllow ?? (this.bottomPad + (hb.y0 / CANVAS_H) * this.height);
+    this.throwAcrossScreens = config.throwAcrossScreens ?? !config.physics.confineToScreen;
     this.logicalSpace = config.logicalSpace === true;
     this.motionScale = config.motionScale && config.motionScale > 0 ? config.motionScale : 1;
 
@@ -272,7 +278,7 @@ export class PetSprite {
     this.stage.style.height = pct(this.height, winH);
     // The stage sits shifted down by bottomPad at rest (feet stay visible).
     this.stage.style.setProperty('--bottom-pad-ratio', `${(((this.bottomPad / this.height) * 100) || 0).toFixed(4)}%`);
-    this.stage.style.transform = `translateY(${((this.bottomPad / this.height) * 100).toFixed(4)}%)`;
+    this.applyStageTransform();
 
     const hx = this.margin.l + this.hitRect.x;
     const hy = this.margin.t + this.hitRect.y;
@@ -328,6 +334,64 @@ export class PetSprite {
     this._facing = value;
     this.markPoseDirty();
     this.applyVideoTransform();
+  }
+
+  private applyStageTransform(): void {
+    const pad = this.stage.classList.contains('is-held')
+      ? '0%'
+      : `${((this.bottomPad / this.height) * 100).toFixed(4)}%`;
+    const hasTilt = Math.abs(this.throwTiltDeg) > 0.05;
+    this.stage.style.transformOrigin = hasTilt ? '50% 65%' : '';
+    this.stage.style.transform = `translateY(${pad})${hasTilt ? ` rotate(${this.throwTiltDeg.toFixed(2)}deg)` : ''}`;
+  }
+
+  private setThrowTilt(deg: number): void {
+    const normalized = Math.abs(deg) < 0.05 ? 0 : deg;
+    if (Math.abs(this.throwTiltDeg - normalized) < 0.05) {
+      if (normalized === 0 && this.throwTiltDeg !== 0) {
+        this.throwTiltDeg = 0;
+        this.applyStageTransform();
+      }
+      return;
+    }
+    this.throwTiltDeg = normalized;
+    this.applyStageTransform();
+  }
+
+  private settleTiltToZero(): void {
+    this.tiltSettleToken++;
+    if (this.tiltSettleRef) {
+      cancelAnimationFrame(this.tiltSettleRef);
+      this.tiltSettleRef = 0;
+    }
+    if (Math.abs(this.throwTiltDeg) < 0.05) {
+      this.throwTiltDeg = 0;
+      this.applyStageTransform();
+      return;
+    }
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      this.setThrowTilt(0);
+      return;
+    }
+    const token = this.tiltSettleToken;
+    let last = performance.now();
+    const step = () => {
+      if (this.tiltSettleToken !== token) return;
+      const now = performance.now();
+      const dt = Math.min((now - last) / 1000, 0.05);
+      last = now;
+      const next = this.throwTiltDeg * Math.exp(-dt * 18);
+      if (Math.abs(next) < 0.25) {
+        this.throwTiltDeg = 0;
+        this.tiltSettleRef = 0;
+        this.applyStageTransform();
+        return;
+      }
+      this.throwTiltDeg = next;
+      this.applyStageTransform();
+      this.tiltSettleRef = requestAnimationFrame(step);
+    };
+    this.tiltSettleRef = requestAnimationFrame(step);
   }
 
   private applyVideoTransform(): void {
@@ -504,6 +568,11 @@ export class PetSprite {
 
   /** Release active Blob URLs and in-flight fetches. */
   dispose(): void {
+    this.tiltSettleToken++;
+    if (this.tiltSettleRef) {
+      cancelAnimationFrame(this.tiltSettleRef);
+      this.tiltSettleRef = 0;
+    }
     for (const el of [this.videoA, this.videoB]) {
       if (!el) continue;
       this.clearLoadState(el);
@@ -1165,14 +1234,34 @@ export class PetSprite {
       this.throwRef = 0;
     }
     this.throwState = null;
+    this.tiltSettleToken++;
+    if (this.tiltSettleRef) {
+      cancelAnimationFrame(this.tiltSettleRef);
+      this.tiltSettleRef = 0;
+    }
+    if (this.throwTiltDeg !== 0) {
+      this.throwTiltDeg = 0;
+      this.applyStageTransform();
+    }
   }
 
   /** Gravity integration with edge bouncing, landing squash and flight reports. */
-  startThrow(px: number, py: number, vx: number, vy: number): void {
+  startThrow(px: number, py: number, vx: number, vy: number, acrossScreens?: boolean): void {
     this.stopDragFollow();
     this.stopMove();
+    this.tiltSettleToken++;
+    if (this.tiltSettleRef) {
+      cancelAnimationFrame(this.tiltSettleRef);
+      this.tiltSettleRef = 0;
+    }
     const physics = this.config.physics;
-    const lockScreen = physics.confineToScreen ? screenOfBox(this.throwSpaceOf(), px, py) : -1;
+    const allowAcross = acrossScreens ?? this.throwAcrossScreens;
+    const lockScreen = !allowAcross ? screenOfBox(this.throwSpaceOf(), px, py) : -1;
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const initPose = throwVisualPose(vx, vy, this._facing);
+    this.facing = initPose.facing;
+    this.setThrowTilt(reducedMotion ? 0 : initPose.tiltDeg);
+
     const token = ++this.throwToken;
     let state: ThrowState = { x: px, y: py, vx, vy };
     let last = performance.now();
@@ -1230,6 +1319,16 @@ export class PetSprite {
           }
         }
       }
+      const pose = throwVisualPose(state.vx, state.vy, this._facing);
+      if (pose.facing !== this._facing) {
+        this.facing = pose.facing;
+      }
+      if (!reducedMotion) {
+        const targetTilt = pose.tiltDeg;
+        const snap = res.bounced ? 0.55 : 1 - Math.exp(-dt * 24);
+        const nextTilt = this.throwTiltDeg + (targetTilt - this.throwTiltDeg) * snap;
+        this.setThrowTilt(Math.abs(targetTilt - nextTilt) < 0.15 ? targetTilt : nextTilt);
+      }
       this.sendBounds(res.x, res.y);
       // Landing squash on the air → ground transition.
       const curBounds = sp.bounds[res.screen] ?? sp.bounds[0];
@@ -1242,6 +1341,7 @@ export class PetSprite {
       if (res.atRest) {
         this.throwRef = 0;
         this.throwState = null;
+        this.settleTiltToZero();
         const hull = this.geometry.hull;
         this.customPos = {
           rx: (this.pos!.x + this.halfW - hull.x) / hull.width,
@@ -1259,10 +1359,10 @@ export class PetSprite {
   others: Record<string, { x: number; y: number; vx: number; vy: number; size: number; bottomPad?: number } | null> = {};
 
   /** External throw command: angle (deg, CCW from east) + power multiplier. */
-  throwWith(angleDeg: number, power: number): void {
+  throwWith(angleDeg: number, power: number, acrossScreens?: boolean): void {
     if (this.dragState.active) return;
     const v = throwVelocity(angleDeg, power);
-    if (this.pos) this.startThrow(this.pos.x, this.pos.y, v.vx, v.vy);
+    if (this.pos) this.startThrow(this.pos.x, this.pos.y, v.vx, v.vy, acrossScreens);
   }
 
   /** Collision bounce from another pet. */
@@ -1270,7 +1370,7 @@ export class PetSprite {
     this.stopMove();
     this.stopDragFollow();
     this.stopThrow();
-    if (this.pos) this.startThrow(this.pos.x, this.pos.y, vx, vy);
+    if (this.pos) this.startThrow(this.pos.x, this.pos.y, vx, vy, this.throwAcrossScreens);
   }
 
   // ── Motion: position command ───────────────────────────────────────────────
@@ -1451,6 +1551,10 @@ export class PetSprite {
       d.moveX = e.screenX;
       d.moveY = e.screenY;
       this.stage.classList.add('is-held');
+      this.applyStageTransform();
+      if (Math.abs(dx) > Math.abs(dy) * 0.5) {
+        this.facing = dx > 0 ? 'right' : 'left';
+      }
       if ((this.config.animations.drag ?? []).length && !this.sleeping) {
         this.playOnce(pick(this.config.animations.drag!));
       }
@@ -1474,6 +1578,7 @@ export class PetSprite {
     this.hitEl.classList.remove('dragging');
     this.stopDragFollow();
     this.stage.classList.remove('is-held');
+    this.applyStageTransform();
     this.syncInputBusy();
     if (wasDragging && this.pos) {
       this.justDragged = true;
@@ -1854,7 +1959,11 @@ export class PetSprite {
         this.moveToCenter(cmd.x, cmd.y, cmd.mode, cmd.duration ?? 0);
         return;
       case 'throw':
-        this.throwWith(cmd.angle, cmd.power);
+        this.throwWith(cmd.angle, cmd.power, cmd.acrossScreens);
+        return;
+      case 'throw-across-screens':
+        this.throwAcrossScreens = Boolean(cmd.enabled);
+        (this.config as { throwAcrossScreens?: boolean }).throwAcrossScreens = this.throwAcrossScreens;
         return;
       case 'sleep':
         this.setSleep({ sleeping: true, start: cmd.start, loop: cmd.loop, end: cmd.end });
@@ -1920,6 +2029,7 @@ export class PetSprite {
   private applyNewConfig(config: RendererConfig): void {
     Object.assign(this.config as unknown as Record<string, unknown>, config as unknown as Record<string, unknown>);
     this.geometry = config.geometry;
+    this.throwAcrossScreens = config.throwAcrossScreens ?? !config.physics.confineToScreen;
     this.logicalSpace = config.logicalSpace === true;
     this.motionScale = config.motionScale && config.motionScale > 0 ? config.motionScale : 1;
     this.space = null;

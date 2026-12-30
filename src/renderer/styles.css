@@ -23,7 +23,8 @@ body {
 #pet-stage {
   position: absolute;
   will-change: transform;
-  transform: translateY(var(--bottom-pad, 0px));
+  transform-origin: 50% 65%;
+  transform: translateY(var(--bottom-pad, 0px)) rotate(var(--throw-tilt, 0deg));
 }
 
 #pet-stage.is-held {

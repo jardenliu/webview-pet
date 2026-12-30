@@ -16,6 +16,7 @@ import {
   throwSpace,
   throwStepRegion,
   throwVelocity,
+  throwVisualPose,
   trimTrail,
   type DragSample,
   type PetCollider,
@@ -233,8 +234,18 @@ describe('throwFrame', () => {
     for (let i = 0; i < 120; i++) {
       const r = throwFrame(s, 1 / 60, multi, physics, 0);
       expect(r.x).toBeLessThanOrEqual(1920 - 462 + 1);
+      expect(r.screen).toBe(0);
       s = { x: r.x, y: r.y, vx: r.vx, vy: r.vy };
     }
+
+    // Locked to secondary screen (index 1): thrown leftward toward seam, bounces back onto screen 1
+    let s2 = { x: 1950, y: 500, vx: -2500, vy: -200 };
+    for (let i = 0; i < 120; i++) {
+      const r = throwFrame(s2, 1 / 60, multi, physics, 1);
+      expect(r.screen).toBe(1);
+      s2 = { x: r.x, y: r.y, vx: r.vx, vy: r.vy };
+    }
+    expect(s2.x).toBeGreaterThanOrEqual(1920 - 1);
   });
 
   test('topAllow shifts minY so hit-box top touches area.y accurately', () => {
@@ -361,6 +372,46 @@ describe('throwFrame', () => {
       sLocked = { x: r.x, y: r.y, vx: r.vx, vy: r.vy };
     }
     expect(lockedBounced).toBe(true);
+  });
+});
+
+describe('throwVisualPose', () => {
+  test('facing follows horizontal travel direction and flips on wall bounce', () => {
+    // Thrown right while previously facing left -> faces right and leans right (+75°)
+    const launchRight = throwVisualPose(1200, 0, 'left');
+    expect(launchRight.facing).toBe('right');
+    expect(launchRight.tiltDeg).toBeCloseTo(75, 3);
+
+    // Bounced off right wall moving left -> flips to left and leans left (-75°)
+    const bounceLeft = throwVisualPose(-1000, 0, 'right');
+    expect(bounceLeft.facing).toBe('left');
+    expect(bounceLeft.tiltDeg).toBeCloseTo(-75, 3);
+  });
+
+  test('diagonal flights align head along velocity direction', () => {
+    const upRight = throwVisualPose(900, -900, 'left');
+    expect(upRight.facing).toBe('right');
+    expect(upRight.tiltDeg).toBeCloseTo(45, 3);
+
+    const upLeft = throwVisualPose(-900, -900, 'right');
+    expect(upLeft.facing).toBe('left');
+    expect(upLeft.tiltDeg).toBeCloseTo(-45, 3);
+  });
+
+  test('straight vertical throws preserve facing and stay upright without flipping upside down', () => {
+    const up = throwVisualPose(0, -1200, 'left');
+    expect(up.facing).toBe('left');
+    expect(up.tiltDeg).toBeCloseTo(0, 5);
+
+    const down = throwVisualPose(0, 1200, 'right');
+    expect(down.facing).toBe('right');
+    expect(down.tiltDeg).toBeCloseTo(0, 5);
+  });
+
+  test('slowing down near rest returns tilt to 0 and preserves facing', () => {
+    const slow = throwVisualPose(20, 5, 'right');
+    expect(slow.facing).toBe('right');
+    expect(slow.tiltDeg).toBe(0);
   });
 });
 

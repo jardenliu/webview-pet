@@ -26,7 +26,11 @@ import {
   SPRING_K,
   SUBSTEP_MAX,
   SUBSTEP_PX,
+  THROW_FACE_SPEED,
+  THROW_MAX_TILT_DEG,
   THROW_SPEED_ANCHOR,
+  THROW_TILT_DEAD_ZONE,
+  THROW_TILT_FULL_SPEED,
   TRAIL_KEEP_MS,
 } from './constants.js';
 
@@ -320,7 +324,7 @@ export const throwStepRegion = (
     y,
     vx,
     vy,
-    screen: screenOfBox(space, x, y),
+    screen: pickScreen(screenOfBox(space, x, y)),
     bounced,
     atRest: isRestingOnContacts(contacts, { vx, vy }),
     hit,
@@ -397,6 +401,34 @@ export const slingshotPower = (dist: number, size: number): number => {
 
 /** Pull vector → launch angle (degrees): the pet flies opposite the pull. */
 export const pullAngle = (pullX: number, pullY: number): number => (Math.atan2(pullY, -pullX) * 180) / Math.PI;
+
+/**
+ * Compute the horizontal facing and forward-lean body tilt (degrees clockwise)
+ * for a thrown or bouncing pet from its velocity `(vx, vy)`.
+ *
+ * - `facing` tracks horizontal travel (`vx > 0` → `'right'`, `vx < 0` → `'left'`)
+ *   whenever `|vx| > THROW_FACE_SPEED`, keeping `currentFacing` for near-vertical throws.
+ * - `tiltDeg` points the pet's head along the forward velocity direction (0° = up,
+ *   +75° = right, -75° = left), ramping smoothly to 0° near rest so the pet settles upright.
+ */
+export const throwVisualPose = (
+  vx: number,
+  vy: number,
+  currentFacing: 'left' | 'right',
+): { facing: 'left' | 'right'; tiltDeg: number } => {
+  const facing: 'left' | 'right' =
+    vx > THROW_FACE_SPEED ? 'right' : vx < -THROW_FACE_SPEED ? 'left' : currentFacing;
+  const speed = Math.hypot(vx, vy);
+  if (!(speed >= THROW_TILT_DEAD_ZONE) || Math.abs(vx) < 1e-6) {
+    return { facing, tiltDeg: 0 };
+  }
+  // Clockwise angle from UP (0, -1): up=0°, right=+90°, down=+180°, left=-90°.
+  const headingDeg = (Math.atan2(vx, -vy) * 180) / Math.PI;
+  const clamped = Math.max(-THROW_MAX_TILT_DEG, Math.min(THROW_MAX_TILT_DEG, headingDeg));
+  const ramp = Math.min(1, (speed - THROW_TILT_DEAD_ZONE) / (THROW_TILT_FULL_SPEED - THROW_TILT_DEAD_ZONE));
+  const smoothRamp = ramp * ramp * (3 - 2 * ramp);
+  return { facing, tiltDeg: clamped * smoothRamp };
+};
 
 /**
  * Slingshot launch velocity. Same angle convention as {@link throwVelocity} but

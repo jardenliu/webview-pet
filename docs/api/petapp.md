@@ -13,6 +13,7 @@ const app = new PetApp(options?);
 ```ts
 interface PetAppOptions {
   physics?: Partial<PhysicsParams>;        // 全局默认物理参数
+  throwAcrossScreens?: boolean;             // 扔宠物是否允许跨屏，false 时锁在当前屏反弹（默认 true）
   tray?: TrayOptions;                      // 托盘图标与菜单，省略则无托盘
   taskbarWatchdog?: boolean;               // Windows：周期性重申跳过任务栏（默认 true）
   topmostWatchdog?: boolean | number;      // 周期性重申置顶（true=10s，数字=间隔 ms，false 关闭；macOS/Windows 默认 true，Linux 默认 false）

@@ -22,6 +22,7 @@ interface PetConfig {
   animations: PetAnimations;  // 动画池（必填）
   animationWeights?: AnimationWeights;
   physics?: Partial<PhysicsParams>;   // 覆盖全局物理
+  throwAcrossScreens?: boolean;      // 扔宠物是否允许跨屏（默认继承 app，默认 true）
   font?: PetFontConfig;
   fixed?: boolean;            // true = 永不自主转向 / 漫游
   clickSound?: boolean | string;

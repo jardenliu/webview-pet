@@ -325,6 +325,7 @@ export const buildRendererConfig = (o: {
   metrics: WindowMetrics;
   geometry: DisplayGeometry;
   home: { x: number; y: number };
+  throwAcrossScreens?: boolean;
   logicalSpace?: boolean;
   motionScale?: number;
   font: { family: string; size: number; file: string | null };
@@ -372,6 +373,7 @@ export const buildRendererConfig = (o: {
   },
   home: o.home,
   geometry: o.geometry,
+  throwAcrossScreens: o.throwAcrossScreens,
   logicalSpace: o.logicalSpace,
   motionScale: o.motionScale,
   hoverReleaseMs: o.hoverReleaseMs,

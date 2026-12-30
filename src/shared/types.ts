@@ -223,6 +223,11 @@ export interface PetConfig {
   animationWeights?: AnimationWeights;
   /** Physics parameters; merged over the app-level defaults. */
   physics?: Partial<PhysicsParams>;
+  /**
+   * Allow throwing this pet across monitor boundaries. When `false`, thrown pets
+   * bounce off the edges of the monitor they were thrown from. Inherits app default (`true`).
+   */
+  throwAcrossScreens?: boolean;
   /** Font settings for bubbles and menus. */
   font?: PetFontConfig;
   /** When true the pet never turns/wanders on its own. */
@@ -314,6 +319,15 @@ export interface MovePayload {
   tailSec?: number;
 }
 
+export interface ThrowPayload {
+  /** Launch angle in degrees (0 = right, CCW positive). */
+  angle: number;
+  /** Launch power multiplier (×1 ≈ 1200 px/s). */
+  power: number;
+  /** Override whether this throw can cross monitor boundaries. */
+  acrossScreens?: boolean;
+}
+
 export interface SleepPayload {
   sleeping: true;
   start: string;
@@ -326,7 +340,8 @@ export type HostCommand =
   | ({ t: 'say' } & SayPayload)
   | { t: 'menu'; items: MenuNode[] }
   | ({ t: 'move' } & MovePayload)
-  | { t: 'throw'; angle: number; power: number }
+  | ({ t: 'throw' } & ThrowPayload)
+  | { t: 'throw-across-screens'; enabled: boolean }
   | ({ t: 'sleep' } & SleepPayload)
   | { t: 'wake' }
   | { t: 'freeze'; frozen: boolean }
@@ -460,6 +475,8 @@ export interface RendererConfig {
   home: { x: number; y: number };
   /** Multi-monitor geometry (physical px on Win/Linux; AppKit logical points on macOS when logicalSpace is true). */
   geometry: DisplayGeometry;
+  /** Whether throwing this pet can cross monitor boundaries. Default true. */
+  throwAcrossScreens?: boolean;
   /**
    * True on macOS when host & renderer operate in unified AppKit logical desktop
    * points so mixed-DPI multi-monitor setups (e.g. 2x Retina + 1x QHD) share a

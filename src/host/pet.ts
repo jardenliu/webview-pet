@@ -93,6 +93,11 @@ export interface MoveToOptions {
   duration?: number;
 }
 
+export interface ThrowAtOptions {
+  /** Override whether this throw can cross monitor boundaries. Defaults to the pet's `throwAcrossScreens` (true). */
+  acrossScreens?: boolean;
+}
+
 export interface StatusOptions {
   /** Terminal statuses show a 10 s bubble and never auto-rotate. */
   terminal?: boolean;
@@ -149,6 +154,7 @@ export class Pet {
   private readonly platform: string;
   private readonly animationFormat: AnimationFormat;
   private clickThroughMode: ClickThroughMode;
+  private throwAcrossScreens: boolean;
   private rendererConfig: RendererConfig;
 
   private pose: Pose = { x: 0, y: 0, facing: 'left', sleeping: false, flying: false, dragging: false };
@@ -182,6 +188,7 @@ export class Pet {
       primaryIndex?: number;
       platform?: string;
       clickThrough?: ClickThroughMode;
+      throwAcrossScreens?: boolean;
     },
   ) {
     this.config = config;
@@ -191,6 +198,7 @@ export class Pet {
     this.animationFormat = config.animationFormat ?? 'auto';
     this.clickThroughMode = normalizeClickThroughMode(config.clickThrough ?? defaults.clickThrough ?? 'auto');
     this.physicsMerged = { ...DEFAULT_PHYSICS, ...(defaults.physics ?? {}), ...(config.physics ?? {}) };
+    this.throwAcrossScreens = resolveThrowAcrossScreens(config, defaults);
     const primaryIndex = defaults.primaryIndex ?? 0;
     const resolved = resolveMonitorsForPlatform(defaults.monitors, this.platform, primaryIndex);
     const geometry = buildGeometry(resolved.monitors);
@@ -249,6 +257,7 @@ export class Pet {
       preferredFormat,
       defaultExt,
       assetMap: Object.keys(assetMap).length > 0 ? assetMap : undefined,
+      throwAcrossScreens: this.throwAcrossScreens,
       logicalSpace: this.logicalSpace,
       motionScale: this.displayScale,
     });
@@ -491,8 +500,24 @@ export class Pet {
   }
 
   /** Throw the pet: `angle` in degrees (0 = right, CCW positive), `power` ×1 ≈ 1200 px/s. */
-  throwAt(angle: number, power = 1): void {
-    this.send({ t: 'throw', angle, power });
+  throwAt(angle: number, power = 1, options: ThrowAtOptions = {}): void {
+    this.send({ t: 'throw', angle, power, acrossScreens: options.acrossScreens });
+  }
+
+  /**
+   * Allow or disallow throwing this pet across monitor boundaries at runtime.
+   * Default `true`.
+   */
+  setThrowAcrossScreens(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.throwAcrossScreens = next;
+    this.rendererConfig = { ...this.rendererConfig, throwAcrossScreens: next };
+    this.send({ t: 'throw-across-screens', enabled: next });
+  }
+
+  /** Whether throwing this pet can cross monitor boundaries. */
+  getThrowAcrossScreens(): boolean {
+    return this.throwAcrossScreens;
   }
 
   /** Return to the configured home position (corner placement). */
@@ -749,6 +774,7 @@ export class Pet {
         bottomPad: this.metrics.bottomPad,
         topAllow: this.metrics.topAllow,
       },
+      throwAcrossScreens: this.throwAcrossScreens,
       logicalSpace: this.logicalSpace,
       motionScale: this.displayScale,
     };
@@ -786,6 +812,16 @@ export class Pet {
 
 function clamp01(v: number): number {
   return Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0));
+}
+
+function resolveThrowAcrossScreens(
+  config: PetConfig,
+  defaults: { physics?: Partial<PhysicsParams>; throwAcrossScreens?: boolean },
+): boolean {
+  if (config.throwAcrossScreens !== undefined) return Boolean(config.throwAcrossScreens);
+  if (defaults.throwAcrossScreens !== undefined) return Boolean(defaults.throwAcrossScreens);
+  const confine = config.physics?.confineToScreen ?? defaults.physics?.confineToScreen ?? DEFAULT_PHYSICS.confineToScreen;
+  return !confine;
 }
 
 function resolveClickSound(clickSound: boolean | string | undefined): string | null {

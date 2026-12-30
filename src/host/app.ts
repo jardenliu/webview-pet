@@ -27,6 +27,11 @@ export interface TrayOptions {
 export interface PetAppOptions {
   /** Global default physics, overridable per pet. */
   physics?: Partial<PhysicsParams>;
+  /**
+   * Allow throwing pets across monitor boundaries. When `false`, thrown pets
+   * bounce off the edges of the monitor they were thrown from. Default `true`.
+   */
+  throwAcrossScreens?: boolean;
   /** System-tray icon and menu. Omit for no tray. */
   tray?: TrayOptions;
   /** Re-assert skip-taskbar periodically (Windows explorer rebuild workaround). Default true. */
@@ -139,6 +144,7 @@ export class PetApp {
       primaryIndex: this.primaryIndexCache,
       platform: this.options.platform,
       clickThrough: this.options.clickThrough,
+      throwAcrossScreens: this.options.throwAcrossScreens,
     });
     if (this.started) {
       this.attachPet(pet);

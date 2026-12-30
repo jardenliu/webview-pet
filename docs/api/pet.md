@@ -79,12 +79,21 @@ interface MoveToOptions {
 }
 ```
 
-### throwAt(angle, power?)
+### throwAt(angle, power?, options?)
 
-以 `angle` 度方向、`power` 倍力度抛出。
+以 `angle` 度方向、`power` 倍力度抛出，可通过 `options.acrossScreens` 覆盖本次抛掷是否允许跨屏。
 
 ```ts
-pet.throwAt(angle: number, power = 1): void;
+pet.throwAt(angle: number, power = 1, options?: ThrowAtOptions): void;
+
+interface ThrowAtOptions {
+  acrossScreens?: boolean;  // 本次抛掷是否允许跨屏（默认继承宠物配置 true）
+}
+```
+
+```ts
+pet.setThrowAcrossScreens(enabled: boolean): void; // 运行时切换扔宠物是否跨屏
+pet.getThrowAcrossScreens(): boolean;              // 查询当前配置
 ```
 
 ### goHome() / setPosition(x, y) / getPose()

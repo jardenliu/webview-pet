@@ -64,7 +64,8 @@ pet.getPose();         // { x, y, facing, ... } 查询当前位姿
 
 ## 多屏
 
-- 抛掷可以**穿越屏幕边界**，落到另一块显示器上（除非 `confineToScreen: true`）；
+- 抛掷默认允许**穿越屏幕边界**落到另一块显示器上（`throwAcrossScreens: true`）；可在 `new PetApp({ throwAcrossScreens: false })`、`createPet({ throwAcrossScreens: false })`、运行时 `pet.setThrowAcrossScreens(false)` 或单次 `pet.throwAt(angle, power, { acrossScreens: false })` 中关闭，关闭后扔出时会在当前屏幕边缘反弹；
+- 若设置 `physics.confineToScreen: true`，抛掷与自主漫游都会锁在当前屏；
 - 显示器插拔时窗口几何自动刷新，`pet.refreshGeometry()` / `pet.updateMonitors()` 可手动同步；
 - `position.corner` 锚定的是**主屏**工作区角落：`'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' | 'center'`。
 
