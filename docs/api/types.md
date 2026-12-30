@@ -23,7 +23,7 @@ interface PetConfig {
   animationWeights?: AnimationWeights;
   physics?: Partial<PhysicsParams>;   // 覆盖全局物理
   throwAcrossScreens?: boolean;      // 扔宠物是否允许跨屏（默认继承 app，默认 true）
-  throwSensitivity?: boolean | number; // 拖拽抛掷灵敏度（正数，false/0 关闭；默认继承 app，默认 1）
+  throwSensitivity?: ThrowSensitivity; // 拖拽抛掷灵敏度（正数，false/0 关闭；默认继承 app，默认 1）
   font?: PetFontConfig;
   fixed?: boolean;            // true = 永不自主转向 / 漫游
   clickSound?: boolean | string;
@@ -109,6 +109,9 @@ interface AnimationWeights {
 ## PhysicsParams
 
 ```ts
+type ThrowSensitivity = boolean | number;
+// 正数（默认 1）：灵敏度倍率（越小越难触发，越大越易触发）；false 或 0 关闭拖拽抛掷，true 等价于 1
+
 interface PhysicsParams {
   gravity: number;            // px/s²
   restitution: number;        // 0..1 落地能量保留
@@ -117,7 +120,7 @@ interface PhysicsParams {
   throwPower: number;         // 抛掷力度倍率
   petCollision: boolean;      // 多宠碰撞
   confineToScreen: boolean;   // 锁屏
-  throwSensitivity?: boolean | number; // 拖拽抛掷触发灵敏度（可选，默认 1；false/0 关闭）
+  throwSensitivity?: ThrowSensitivity; // 拖拽抛掷触发灵敏度（可选，默认 1；false/0 关闭）
 }
 ```
 
@@ -145,10 +148,10 @@ interface HitBox {            // 640×360 画布坐标
 ```ts
 interface MenuItemSpec {
   id: string;                  // 点击通过 menu-click 回传；'-' 为分隔线
-  label: string;
+  label: string;               // 显示文案（分隔线忽略）
   group?: string;              // 同组且 ≥ 2 项时收进子菜单
-  children?: MenuItemSpec[];   // 嵌套子菜单（支持三级及以上任意深度）
-  enabled?: boolean;
+  children?: MenuItemSpec[];   // 嵌套子菜单（支持三级及以上任意深度级联）
+  enabled?: boolean;           // false 时隐藏该项
 }
 
 interface BubbleConfig {
@@ -188,14 +191,30 @@ interface MovePayload {
   tailSec?: number;
 }
 
-interface PlaybackReceipt {
-  playbackId: string;
-  status: string;
-  reason?: string;
+interface ThrowPayload {
+  angle: number;                          // 角度（0 = 向右，逆时针为正）
+  power: number;                          // 力度倍率（×1 ≈ 1200 px/s）
+  acrossScreens?: boolean;                // 覆盖本次抛掷是否允许跨屏
+}
+
+interface ThrowAtOptions {
+  acrossScreens?: boolean;                // 单次 throwAt() 是否允许跨屏
 }
 
 interface SetSizeOptions {
-  anchor?: 'center' | 'top-left'; // 缩放锚点，默认 'center'
+  anchor?: 'center' | 'top-left'; // 缩放锚点，默认 'center'；'top-left' 保持左上角锚点
+}
+
+interface ScreenWorkArea {
+  winX: number; winY: number;             // 窗口左上角（物理像素）
+  x: number; y: number;                   // 工作区左上角
+  width: number; height: number;          // 工作区宽高
+}
+
+interface PlaybackReceipt {
+  playbackId: string;
+  status: 'accepted' | 'playing' | 'ended' | 'failed' | 'cancelled';
+  reason?: string;
 }
 ```
 
@@ -208,7 +227,7 @@ interface PetEventMap {
   'drag-start': [{ x: number; y: number }];
   'drag-end': [{ x: number; y: number; vx: number; vy: number }];
   'throw-start': [{ x: number; y: number; vx: number; vy: number }];
-  'throw-end': [{ x: number; y: number; reason: string }];
+  'throw-end': [{ x: number; y: number; reason: 'rest' | 'cancelled' | string }];
   'move-ended': [{ x: number; y: number }];
   'sleep-started': [];
   'sleep-ended': [];
@@ -234,19 +253,32 @@ interface PetAppEventMap {
 
 ## 辅助导出
 
-包入口还导出一批可复用的纯函数与常量（物理、运动、抽签等）：
+包入口还导出一批可复用的纯函数、类型与常量（物理、运动、菜单定位、抽签、窗口几何、macOS 桥接等）：
 
 ```ts
 import {
+  // 物理与手感常量
   GRAVITY, RESTITUTION, GROUND_FRICTION, THROW_SPEED_ANCHOR,
+  THROW_FACE_SPEED, THROW_TILT_DEAD_ZONE, THROW_TILT_FULL_SPEED, THROW_MAX_TILT_DEG,
+  DEAD_ZONE_SPEED, DEFAULT_THROW_SENSITIVITY,
+  RELEASE_STALE_MS, RELEASE_WINDOW_MS, RECENT_VELOCITY_WINDOW_MS, RELEASE_IDLE_MS,
+  MIN_THROW_DRAG_DIST, DRAG_SPRING_K, DRAG_SPRING_C,
   DEFAULT_HIT_BOX, DEFAULT_PHYSICS, BUBBLE_DURATION_MS, PET_SIZE_REF,
+  TASKBAR_WATCHDOG_MS, TOPMOST_WATCHDOG_MS,
   // 运动 / 物理纯函数
-  springStep, throwVelocity, estimateReleaseVelocity, slingshotVelocity,
-  softClampSpeed, anchorPixel, planMove, computeHome,
+  springStep, dragSpringStep, throwVelocity, throwVisualPose,
+  estimateReleaseVelocity, normalizeThrowSensitivity, slingshotVelocity,
+  softClampSpeed, clampBoxToRegion, minWindowTopY,
+  anchorPixel, planMove, computeVisibleWindowBounds,
+  resolveMenuPosition, resolveSubmenuPosition,
+  normalizeClickThroughMode, shouldPollForClickThrough,
+  initialIgnoreCursorEvents, fixedIgnoreCursorEvents,
   // 抽签
   pick, pickSlot, pickCategoryAction, pickSleepSet, rollKind,
-  // 几何
-  boundingRect, buildGeometry, monitorRects,
+  // 几何与窗口配置
+  boundingRect, buildGeometry, buildRendererConfig, computeHome,
+  computeWindowMetrics, monitorRects,
+  buildMacOSCollectionBehavior,
 } from 'webview-pet';
 ```
 

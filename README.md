@@ -15,17 +15,18 @@ by plain function calls. Powered by [`@webviewjs/webview`](https://www.npmjs.com
 
 ## 特性
 
-- 🫧 **气泡说话** — `pet.say()` 文字/配图气泡，自动排优先级、限时消失
+- 🫧 **气泡说话** — `pet.say()` 文字/配图气泡，自动排优先级、限时消失，贴顶/贴底自动避让不裁切
 - 🎬 **动画池播放** — 透明视频双缓冲交叉淡入（Windows/Linux 用 VP9-alpha `.webm`，macOS 自动兼容 HEVC-alpha `.mov` 避免 WKWebView 丢失透明通道），待机/转向/拖拽/点击/漫游/事件/睡觉全链
 - 🎲 **随机链** — 权重掷骰（待机/转向/走位/分类小动作），`fixed` 模式不乱跑
-- 🖱️ **拖拽手感** — 过阻尼弹簧跟手、甩抛初速估算、弹弓（双击后拉）、落地 Q 弹
-- 🚀 **抛掷物理** — 重力/反弹/摩擦/多屏边界/屏间穿越、`confineToScreen` 锁屏
+- 🖱️ **拖拽手感** — 临界阻尼弹簧跟手、防漂移松手、可调抛掷灵敏度（`throwSensitivity`）、弹弓（双击后拉）、落地 Q 弹
+- 🚀 **抛掷物理** — 重力/反弹/摩擦、朝向与倾斜跟随（`throwVisualPose`）、可配置跨屏抛掷（`throwAcrossScreens`）、`confineToScreen` 锁屏
 - 💤 **睡觉状态机** — start/loop/end 三段式动画套件，睡着拒扰、点击叫醒
 - 🔒 **占用锁** — 第三方独占控制，用户拖走即抢锁（用户优先）
 - 📊 **状态联动** — 外部状态档位 → 对应动画 + 气泡（如「思考中/干活中/完成」）
-- 🧩 **右键菜单** — 默认留空、完全由调用方指定（支持初始配置与运行时增删改、分组子菜单、`menu-click` 事件回传）
+- 🧩 **右键菜单** — 默认留空、完全由调用方指定（支持初始配置与运行时增删改、分组与任意深度 `children` 级联子菜单、屏幕角落自动翻转防堆叠、`menu-click` 事件回传）
+- 📐 **动态缩放** — 支持运行时 `pet.setSize(size, { anchor })` / `pet.getSize()` 调整尺寸并自动钳制在工作区内
 - 🐾 **多宠物** — 一宠一窗、跨宠碰撞（动量守恒）、托盘统一管理
-- 🪟 **常驻最前 & 点击穿透** — 默认置顶、跨桌面（Spaces）、覆盖 macOS 原生全屏应用、周期性置顶保活；支持 `clickThrough: true \| false \| 'auto'` 配置与运行时切换
+- 🪟 **常驻最前 & 点击穿透** — 默认置顶、跨桌面（Spaces）、覆盖 macOS 原生全屏应用、周期性置顶保活、自动适配 Windows/macOS 工作区与多屏 DPI；支持 `clickThrough: true \| false \| 'auto'` 配置与运行时切换
 - 📦 **零 DSH / 零 Electron 依赖** — 纯函数 API，任何 Node.js ≥ 20 或 Bun 项目可调用
 
 ## 安装
@@ -152,12 +153,13 @@ interface PetAnimations {
 
 | 函数 | 说明 |
 | --- | --- |
-| `new PetApp(options?)` | 创建应用。`{ physics, throwAcrossScreens, menu, tray, taskbarWatchdog, topmostWatchdog, alwaysOnTop, clickThrough, visibleOnAllWorkspaces, showInFullscreen, macosAccessory, devtools, keepAliveAfterClose }` |
+| `new PetApp(options?)` | 创建应用。`{ physics, throwAcrossScreens, throwSensitivity, menu, tray, taskbarWatchdog, topmostWatchdog, alwaysOnTop, clickThrough, visibleOnAllWorkspaces, showInFullscreen, macosAccessory, devtools, keepAliveAfterClose, platform }` |
 | `app.createPet(config)` | 创建宠物（可在 `start()` 前后调用，命令自动缓冲） |
 | `app.start()` | 启动事件循环、创建窗口与托盘 |
 | `app.quit()` | 关闭全部宠物窗口并退出 |
 | `app.getPets()` / `app.getPet(id)` | 查询宠物 |
 | `app.removePet(id)` | 移除单只宠物 |
+| `app.getMonitors()` / `app.getPrimaryIndex()` | 查询显示器几何（物理像素 / macOS 逻辑点） |
 | `app.notify(title, body?)` | 系统通知 |
 | `app.on('ready' \| 'pet-added' \| 'pet-removed' \| 'quit', fn)` | 应用事件 |
 
@@ -170,10 +172,12 @@ interface PetAnimations {
 | `pet.play(name, { facing, loop, squash, move })` | 点播动画，返回 `{ playbackId, done }`；`done` 回 `ended/failed/cancelled` |
 | `pet.playUrl(url, opts)` | 播放外部视频 URL（webm/mov）或本地动画文件一次 |
 | `pet.moveTo(x, y, { mode: 'instant'\|'spring'\|'line', duration })` | 移动到归一化坐标（0~1，多屏外接矩形） |
-| `pet.throwAt(angle, power)` | 抛掷（度，0=右、逆时针正；power 1 ≈ 1200 px/s） |
+| `pet.throwAt(angle, power?, { acrossScreens? })` | 抛掷（度，0=右、逆时针正；power 1 ≈ 1200 px/s；可覆盖是否跨屏） |
+| `pet.setThrowAcrossScreens(enabled)` / `getThrowAcrossScreens()` | 运行时切换 / 查询扔宠物是否跨屏（默认 `true`） |
 | `pet.setThrowSensitivity(v)` / `getThrowSensitivity()` | 调整 / 查询拖拽抛掷灵敏度（默认 `1`，越小越难触发，`false` / `0` 关闭拖拽抛掷） |
 | `pet.goHome()` | 回初始位置 |
 | `pet.setPosition(x, y)` | 绝对定位（物理像素，包围盒左上角） |
+| `pet.setSize(size, { anchor })` / `getSize()` | 运行时调整 / 查询宠物画布宽（默认 `'center'` 锚点，支持 `'top-left'`） |
 | `pet.getPose()` | 实况：归一化位置 + 朝向 + 睡/飞/拖状态 |
 | `pet.sleep()` / `pet.wake()` | 睡觉 / 叫醒（三段式动画，`sleep()` 返回 `{ ok, reason }`） |
 | `pet.isSleeping()` | 是否睡着 |
@@ -181,7 +185,7 @@ interface PetAnimations {
 | `pet.releaseLock()` / `pet.isLocked()` | 释放 / 查询锁 |
 | `pet.setStatus(level, text?, { terminal })` | 外部状态档位（`events.status[level]`）+ 气泡；`terminal` 显示 10s 不轮换 |
 | `pet.clearStatus()` | 清除状态回随机链 |
-| `pet.setMenuItems(items)` / `addMenuItem` / `removeMenuItem` / `getMenuItems` | 右键菜单项（默认留空，`{ id, label, group?, enabled? }`；`id: '-'` 为分隔线） |
+| `pet.setMenuItems(items)` / `addMenuItem` / `removeMenuItem` / `getMenuItems` | 右键菜单项（默认留空，`{ id, label, group?, children?, enabled? }`；`id: '-'` 为分隔线，`children` 支持多级嵌套） |
 | `pet.show()` / `pet.hide()` | 显示 / 隐藏窗口 |
 | `pet.setClickThrough(mode)` / `getClickThrough()` | 设置 / 查询点击穿透模式（`'auto' \| true \| false`） |
 | `pet.squash(amount?)` | Q 弹挤压反馈 |
@@ -244,6 +248,10 @@ bun test             # 共享层单测
 bun run typecheck    # 双 tsconfig 类型检查
 bun run demo         # 运行 basic 示例
 ```
+
+## 更新日志
+
+完整版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## License
 

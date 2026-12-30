@@ -36,18 +36,19 @@ interface SayOptions {
 播放素材池中的动画，返回播放句柄。
 
 ```ts
-pet.play(name: string, options?: PlayOptions): PlaybackHandle;
+pet.play(name: string, options?: PlayOptions & { url?: string }): PlaybackHandle;
 
 interface PlayOptions {
   facing?: Facing;       // 本次播放强制朝向
   loop?: boolean;        // true = 循环直到被打断
   squash?: boolean;      // 起播时 Q 弹挤压反馈
   move?: MovePayload;    // 边播边移动
+  url?: string;          // 直接播放外部视频或本地动画文件路径
 }
 
 interface PlaybackHandle {
   playbackId: string;
-  done: Promise<'ended' | string>;  // 终态状态
+  done: Promise<'ended' | 'failed' | 'cancelled'>;  // 终态状态
 }
 ```
 
@@ -108,14 +109,14 @@ pet.getPose(): Pose;                      // { x, y, facing, ... }
 
 ### setSize(size, options?) / getSize()
 
-运行时调整宠物画布宽度（px，高度按 16:9 自动计算），创建 `app.start()` 前后均可调用：
+运行时调整宠物画布宽度（px，高度按 16:9 自动计算），可在 `app.start()` 前后调用：
 
 ```ts
 pet.setSize(size: number, options?: SetSizeOptions): void;
 pet.getSize(): number; // 当前配置的画布宽 px（默认 462）
 
 interface SetSizeOptions {
-  anchor?: 'center' | 'top-left'; // 默认 'center'：以宠物视觉中心为锚点缩放并自动钳制在可见工作区内
+  anchor?: 'center' | 'top-left'; // 默认 'center'：以宠物视觉中心为锚点缩放并自动钳制在可见工作区内；'top-left' 保持左上角锚点
 }
 ```
 

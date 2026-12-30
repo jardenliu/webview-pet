@@ -33,9 +33,10 @@ const app = new PetApp({
 
 ## 拖拽手感
 
-- **弹簧跟手**：拖动时宠物以临界阻尼弹簧追指针，跟手顺滑且不过冲；
-- **轻放与甩抛**：普通拖拽松手、减速放下或短暂暂停放下都会稳稳停住，只有达到明确甩动速度与位移阈值时才会触发抛掷沿抛物线飞出、落地弹停；
+- **弹簧跟手**：拖动时宠物以临界阻尼子步弹簧追指针，跟手顺滑、无过冲且松手不跳变；
+- **轻放与甩抛**：普通拖拽松手、减速放下、短暂暂停放下或触发 `pointercancel` 都会稳稳停住，只有达到明确甩动速度与位移阈值时才会触发抛掷沿抛物线飞出、落地弹停；抛出和撞墙反弹时自动按速度方向翻转朝向并施加平滑身体前倾（`throwVisualPose`），静止时回正；
 - **灵敏度可调**：通过 `throwSensitivity`（应用级 `PetAppOptions`、单宠 `PetConfig` / `physics`，或运行时 `pet.setThrowSensitivity()`）控制触发难度，设为 `false` 或 `0` 可关闭拖拽抛掷（程序化 `pet.throwAt()` 仍可用）；
+- **顶边与工作区稳定**：Windows 下自动读取可见工作区（`screenWorkArea`）并保持原生窗口顶边不低于 `minWindowTopY(area, panel)`，避免拖至顶部松手后被桌面顶栏（如 MyDock 或顶部任务栏）强行下压；贴顶/贴底时气泡自动避让不裁切；
 - **弹弓**：快速单击后再拉开并松手（达到最小拉距时触发），方向与力度由拉伸向量决定；
 - **拖拽动画**：拖拽期间播放 `animations.drag` 池里的动画；
 - **Q 弹反馈**：落地 / 挤压时播放 squash 形变，`pet.squash(amount)` 也可手动触发。
@@ -58,9 +59,11 @@ pet.moveTo(0.5, 0.35, {
   duration: 800,      // line 模式的时长 ms
 });
 
-pet.throwAt(60, 1.2); // 朝 60° 方向、1.2 倍力度抛出
+pet.throwAt(60, 1.2); // 朝 60° 方向、1.2 倍力度抛出（可选第三个参数 { acrossScreens: false }）
+pet.setThrowAcrossScreens(false); // 运行时切换扔宠物是否跨屏
 pet.goHome();          // 回到初始锚点
 pet.setPosition(x, y); // 直接设置物理像素坐标
+pet.setSize(360);      // 运行时调整画布宽度（px）
 pet.getPose();         // { x, y, facing, ... } 查询当前位姿
 ```
 

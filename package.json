@@ -1,7 +1,7 @@
 {
   "name": "webview-pet",
-  "version": "0.2.0",
-  "description": "Desktop pet (桌宠) library for Node.js and Bun, powered by @webviewjs/webview. Transparent always-on-top pet windows with webm and macOS HEVC-alpha mov animation playback, configurable click-through, drag/throw physics, speech bubbles, sleep, locks, menus and multi-pet support — fully controllable through plain functions.",
+  "version": "0.3.0",
+  "description": "Desktop pet (桌宠) library for Node.js and Bun, powered by @webviewjs/webview. Transparent always-on-top pet windows with webm and macOS HEVC-alpha mov animation playback, configurable click-through, drag/throw physics, speech bubbles, sleep, locks, customizable multi-level menus, runtime resizing and multi-pet support — fully controllable through plain functions.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -15,6 +15,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {

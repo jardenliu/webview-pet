@@ -80,6 +80,19 @@ const pet = app.createPet({
   animationWeights: { idle: 45, turn: 10, move: 15 }, // 剩余概率给 categories
   position: { corner: 'bottom-right', marginX: 32, marginY: 32 },
   clickSound: true,
+  // 右键菜单默认留空，可按需指定（支持 children 多级嵌套）
+  menu: [
+    { id: 'sleep', label: '睡觉' },
+    { id: 'home', label: '回到初始位置' },
+    {
+      id: 'actions',
+      label: '动作',
+      children: [
+        { id: 'sing', label: '哼歌摇摆' },
+        { id: 'stretch', label: '伸懒腰' },
+      ],
+    },
+  ],
 });
 
 await app.start();
@@ -99,12 +112,23 @@ pet.play('伸懒腰').done.then((status) => console.log('播放结束:', status)
 // 移动到屏幕归一化坐标 (x, y) ∈ [0, 1]
 pet.moveTo(0.5, 0.4, { mode: 'spring' });   // instant | spring | line
 
+// 运行时调整宠物画布宽度（px）
+pet.setSize(320);                            // 或 pet.setSize(320, { anchor: 'top-left' })
+
 // 以 angle° 方向、power 力度抛出去
 pet.throwAt(60, 1.2);
 
 // 睡觉 / 叫醒
 pet.sleep();
 pet.wake();
+
+// 响应右键菜单点击
+pet.on('menu-click', ({ menuId }) => {
+  if (menuId === 'sleep') pet.isSleeping() ? pet.wake() : pet.sleep();
+  else if (menuId === 'home') pet.goHome();
+  else if (menuId === 'sing') pet.play('哼歌摇摆');
+  else if (menuId === 'stretch') pet.play('伸懒腰');
+});
 ```
 
 完整 API 见 [Pet](/api/pet) 与 [PetApp](/api/petapp)。

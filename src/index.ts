@@ -157,6 +157,7 @@ export {
   springStep,
   dragSpringStep,
   clampBoxToRegion,
+  minWindowTopY,
   type DragSample,
   type EstimateReleaseVelocityOptions,
 } from './shared/physics.js';

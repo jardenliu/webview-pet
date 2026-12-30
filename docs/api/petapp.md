@@ -26,6 +26,7 @@ interface PetAppOptions {
   macosAccessory?: boolean;                // macOS：Accessory 策略，隐藏 Dock 图标并支持覆盖全屏（默认 true）
   devtools?: boolean;                      // 打开 webview devtools
   keepAliveAfterClose?: boolean;           // 全部窗口关闭后保持进程（默认 false）
+  platform?: string;                       // 覆盖宿主平台标识（默认 process.platform）
 }
 ```
 
@@ -33,7 +34,7 @@ interface PetAppOptions {
 
 ### createPet(config)
 
-创建一只宠物。**必须在 `start()` 之前调用**，窗口在 `start()` 时统一亮起。
+创建一只宠物。可在 `start()` 之前或之后调用（`start()` 之前创建的宠物会在启动时统一亮起，之后创建的会立即挂载窗口）。
 
 ```ts
 const pet = app.createPet(config: PetConfig): Pet;

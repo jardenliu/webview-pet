@@ -25,10 +25,10 @@ features:
     details: 透明视频双缓冲交叉淡入（Windows/Linux 用 VP9-alpha webm，macOS 自动兼容 HEVC-alpha mov）。待机 / 转向 / 拖拽 / 点击 / 漫游 / 事件 / 睡觉全链动画池。
   - icon: 🖱️
     title: 拖拽手感
-    details: 过阻尼弹簧跟手、甩抛初速估算、弹弓（双击后拉）、落地 Q 弹，全都有。
+    details: 临界阻尼弹簧跟手、防漂移松手、可调抛掷灵敏度（throwSensitivity）、弹弓与落地 Q 弹。
   - icon: 🚀
     title: 抛掷物理
-    details: 重力 / 反弹 / 摩擦 / 多屏边界 / 屏间穿越，confineToScreen 可锁屏。
+    details: 重力 / 反弹 / 摩擦、朝向与倾斜跟随、可配置跨屏抛掷（throwAcrossScreens）、confineToScreen 可锁屏。
   - icon: 💤
     title: 睡觉状态机
     details: start / loop / end 三段式动画套件，睡着拒扰、点击叫醒、自然醒。
@@ -40,19 +40,22 @@ features:
     details: 外部状态档位 → 对应动画 + 气泡，例如「思考中 / 干活中 / 完成」。
   - icon: 🧩
     title: 右键菜单
-    details: 默认留空、完全由调用方指定（支持初始配置与运行时增删改、分组子菜单），menu-click 事件回传。
+    details: 默认留空、完全由调用方指定（支持初始配置与运行时增删改、分组与任意深度 children 级联子菜单、角落防堆叠），menu-click 事件回传。
+  - icon: 📐
+    title: 动态缩放
+    details: 支持运行时 pet.setSize(size, { anchor }) / pet.getSize() 调整画布大小并自动钳制在工作区内。
   - icon: 🐾
     title: 多宠物
     details: 一宠一窗、跨宠动量守恒碰撞、托盘统一管理。
   - icon: 🪟
-    title: 点击穿透
-    details: 只有宠物身体响应鼠标，其余区域穿透到下层窗口，不挡工作。
+    title: 点击穿透与工作区
+    details: 支持 'auto' / true / false 点击穿透，自动适配 Windows / macOS 工作区与多屏 DPI。
   - icon: 📦
     title: 零 Electron
     details: 基于 @webviewjs/webview（Tauri 的 tao/wry），Node.js ≥ 20 或 Bun 直接跑。
   - icon: ✨
     title: 纯函数 API
-    details: 不用学事件总线或状态机，一切能力皆函数：say / play / moveTo / throwAt / sleep。
+    details: 不用学事件总线或状态机，一切能力皆函数：say / play / moveTo / throwAt / setSize / sleep。
 ---
 
 ## 30 秒跑起来
