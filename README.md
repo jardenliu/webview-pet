@@ -23,7 +23,7 @@ by plain function calls. Powered by [`@webviewjs/webview`](https://www.npmjs.com
 - 💤 **睡觉状态机** — start/loop/end 三段式动画套件，睡着拒扰、点击叫醒
 - 🔒 **占用锁** — 第三方独占控制，用户拖走即抢锁（用户优先）
 - 📊 **状态联动** — 外部状态档位 → 对应动画 + 气泡（如「思考中/干活中/完成」）
-- 🧩 **右键菜单** — 内置项 + 动作树 + 自定义菜单项（分组子菜单）
+- 🧩 **右键菜单** — 默认留空、完全由调用方指定（支持初始配置与运行时增删改、分组子菜单、`menu-click` 事件回传）
 - 🐾 **多宠物** — 一宠一窗、跨宠碰撞（动量守恒）、托盘统一管理
 - 🪟 **常驻最前 & 点击穿透** — 默认置顶、跨桌面（Spaces）、覆盖 macOS 原生全屏应用、周期性置顶保活；支持 `clickThrough: true \| false \| 'auto'` 配置与运行时切换
 - 📦 **零 DSH / 零 Electron 依赖** — 纯函数 API，任何 Node.js ≥ 20 或 Bun 项目可调用
@@ -72,6 +72,12 @@ const pet = app.createPet({
   animationWeights: { idle: 45, turn: 10, move: 15 }, // 剩余概率给 categories
   position: { corner: 'bottom-right', marginX: 32, marginY: 32 },
   clickSound: true,
+  menu: [
+    { id: 'sleep', label: '睡觉' },
+    { id: 'home', label: '回到初始位置' },
+    { id: 'feed', label: '投喂小鱼干', group: '互动' },
+    { id: 'pat', label: '摸摸头', group: '互动' },
+  ],
 });
 
 await app.start();
@@ -86,6 +92,12 @@ pet.sleep();
 pet.wake();
 
 pet.on('click', () => pet.say('别戳我啦', { duration: 2500 }));
+pet.on('menu-click', ({ menuId }) => {
+  if (menuId === 'sleep') pet.isSleeping() ? pet.wake() : pet.sleep();
+  else if (menuId === 'home') pet.goHome();
+  else if (menuId === 'feed') pet.say('嗷呜，谢谢！');
+  else if (menuId === 'pat') pet.say('嘿嘿~');
+});
 ```
 
 运行完整示例（仓库内，含 12 个演示动画）：
@@ -140,7 +152,7 @@ interface PetAnimations {
 
 | 函数 | 说明 |
 | --- | --- |
-| `new PetApp(options?)` | 创建应用。`{ physics, tray, taskbarWatchdog, topmostWatchdog, alwaysOnTop, clickThrough, visibleOnAllWorkspaces, showInFullscreen, macosAccessory, devtools, keepAliveAfterClose }` |
+| `new PetApp(options?)` | 创建应用。`{ physics, throwAcrossScreens, menu, tray, taskbarWatchdog, topmostWatchdog, alwaysOnTop, clickThrough, visibleOnAllWorkspaces, showInFullscreen, macosAccessory, devtools, keepAliveAfterClose }` |
 | `app.createPet(config)` | 创建宠物（可在 `start()` 前后调用，命令自动缓冲） |
 | `app.start()` | 启动事件循环、创建窗口与托盘 |
 | `app.quit()` | 关闭全部宠物窗口并退出 |
@@ -159,6 +171,7 @@ interface PetAnimations {
 | `pet.playUrl(url, opts)` | 播放外部视频 URL（webm/mov）或本地动画文件一次 |
 | `pet.moveTo(x, y, { mode: 'instant'\|'spring'\|'line', duration })` | 移动到归一化坐标（0~1，多屏外接矩形） |
 | `pet.throwAt(angle, power)` | 抛掷（度，0=右、逆时针正；power 1 ≈ 1200 px/s） |
+| `pet.setThrowSensitivity(v)` / `getThrowSensitivity()` | 调整 / 查询拖拽抛掷灵敏度（默认 `1`，越小越难触发，`false` / `0` 关闭拖拽抛掷） |
 | `pet.goHome()` | 回初始位置 |
 | `pet.setPosition(x, y)` | 绝对定位（物理像素，包围盒左上角） |
 | `pet.getPose()` | 实况：归一化位置 + 朝向 + 睡/飞/拖状态 |
@@ -168,7 +181,7 @@ interface PetAnimations {
 | `pet.releaseLock()` / `pet.isLocked()` | 释放 / 查询锁 |
 | `pet.setStatus(level, text?, { terminal })` | 外部状态档位（`events.status[level]`）+ 气泡；`terminal` 显示 10s 不轮换 |
 | `pet.clearStatus()` | 清除状态回随机链 |
-| `pet.setMenuItems(items)` / `addMenuItem` / `removeMenuItem` | 自定义右键菜单项（`{ id, label, group? }`） |
+| `pet.setMenuItems(items)` / `addMenuItem` / `removeMenuItem` / `getMenuItems` | 右键菜单项（默认留空，`{ id, label, group?, enabled? }`；`id: '-'` 为分隔线） |
 | `pet.show()` / `pet.hide()` | 显示 / 隐藏窗口 |
 | `pet.setClickThrough(mode)` / `getClickThrough()` | 设置 / 查询点击穿透模式（`'auto' \| true \| false`） |
 | `pet.squash(amount?)` | Q 弹挤压反馈 |
@@ -183,8 +196,7 @@ pet.on('drag-start' | 'drag-end', ({ x, y, vx, vy }) => {});
 pet.on('throw-start' | 'throw-end', ({ x, y, ... }) => {});
 pet.on('move-ended', ({ x, y }) => {});        // 归一化落点
 pet.on('sleep-started' | 'sleep-ended', () => {});
-pet.on('menu-click', ({ menuId }) => {});      // 自定义菜单项被点
-pet.on('menu-action', ({ action, name }) => {}); // 内置动作（sleep/home/play/move）
+pet.on('menu-click', ({ menuId }) => {});      // 右键菜单项被点（默认菜单为空，由调用方指定）
 pet.on('pose', (pose) => {});                  // 位置实况（约 400ms 节流）
 pet.on('playback', ({ playbackId, status, reason }) => {});
 pet.on('ended', ({ name, source }) => {});
@@ -201,6 +213,7 @@ interface PhysicsParams {
   groundFriction: number; // 2.5 /s 切向摩擦
   ceilingBounce: boolean; // true 顶部可弹
   throwPower: number;     // 1.0 抛掷力度倍率
+  throwSensitivity?: boolean | number; // 1.0 拖拽抛掷灵敏度（越小越难触发，false/0 关闭）
   petCollision: boolean;  // true 多宠碰撞
   confineToScreen: boolean; // false 抛掷/漫游可跨屏
 }

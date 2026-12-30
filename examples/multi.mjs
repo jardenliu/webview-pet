@@ -37,6 +37,11 @@ function makePet(id, name, corner) {
     animationWeights: { idle: 50, turn: 10, move: 15 },
     position: { corner, marginX: 28, marginY: 28 },
     clickSound: true,
+    menu: [
+      { id: 'greet', label: '打招呼' },
+      { id: 'sleep', label: '睡觉' },
+      { id: 'home', label: '回到初始位置' },
+    ],
   });
 }
 
@@ -46,6 +51,17 @@ const beta = makePet('beta', '小紫', 'bottom-right');
 for (const pet of [alpha, beta]) {
   pet.on('click', () => pet.say('嘿！', { duration: 2000 }));
   pet.on('throw-end', ({ reason }) => console.log(`[${pet.id}] throw-end`, reason));
+  pet.on('sleep-started', () => pet.addMenuItem({ id: 'sleep', label: '起来' }));
+  pet.on('sleep-ended', () => pet.addMenuItem({ id: 'sleep', label: '睡觉' }));
+  pet.on('menu-click', ({ menuId }) => {
+    console.log(`[${pet.id}] menu-click`, menuId);
+    if (menuId === 'greet') pet.say(`你好，我是${pet.name}！`, { duration: 2500 });
+    else if (menuId === 'home') pet.goHome();
+    else if (menuId === 'sleep') {
+      if (pet.isSleeping()) pet.wake();
+      else pet.sleep();
+    }
+  });
   pet.on('pose', () => {});
 }
 

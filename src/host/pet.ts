@@ -10,6 +10,8 @@ import { normalizeClickThroughMode } from '../shared/click-through.js';
 import {
   BUBBLE_DURATION_MS,
   DEFAULT_PHYSICS,
+  DEFAULT_THROW_SENSITIVITY,
+  PET_SIZE_REF,
   SLEEP_REFUSE_MS,
   TERMINAL_BUBBLE_DURATION_MS,
 } from '../shared/constants.js';
@@ -25,16 +27,20 @@ import {
   type AnimationFormat,
 } from '../shared/media.js';
 import { pick, pickSleepSet, pickSlot } from '../shared/pickers.js';
+import { clampBoxToRegion, normalizeThrowSensitivity } from '../shared/physics.js';
 import type {
   ClickThroughMode,
   Facing,
   MenuItemSpec,
+  MenuNode,
   MovePayload,
   PetConfig,
   PhysicsParams,
   PlaybackReceipt,
   Pose,
   RendererConfig,
+  SetSizeOptions,
+  ThrowSensitivity,
 } from '../shared/types.js';
 import {
   buildRendererConfig,
@@ -98,6 +104,8 @@ export interface ThrowAtOptions {
   acrossScreens?: boolean;
 }
 
+export type { SetSizeOptions };
+
 export interface StatusOptions {
   /** Terminal statuses show a 10 s bubble and never auto-rotate. */
   terminal?: boolean;
@@ -134,6 +142,7 @@ export interface PetEventMap {
 type Listener = (...args: unknown[]) => void;
 
 const DEFAULT_TTL = 30_000;
+const MIN_PET_SIZE = 16;
 
 export class Pet {
   readonly id: string;
@@ -148,13 +157,18 @@ export class Pet {
   logicalSpace = false;
   /** @internal */
   displayScale = 1;
+  /** @internal */
+  customPositioned = false;
 
   private readonly emitter = new EventEmitter();
-  private readonly physicsMerged: PhysicsParams;
+  private physicsMerged: PhysicsParams;
   private readonly platform: string;
   private readonly animationFormat: AnimationFormat;
   private clickThroughMode: ClickThroughMode;
   private throwAcrossScreens: boolean;
+  private throwSensitivity: number;
+  private configuredSize: number;
+  private primaryIndex: number;
   private rendererConfig: RendererConfig;
 
   private pose: Pose = { x: 0, y: 0, facing: 'left', sleeping: false, flying: false, dragging: false };
@@ -174,8 +188,8 @@ export class Pet {
     { status: PlaybackReceipt['status']; reason?: string; resolve: (s: PlaybackReceipt['status']) => void }
   >();
 
-  // Custom menu items
-  private menuItems: MenuItemSpec[] = [];
+  // Caller-defined context-menu items (empty by default)
+  private menuItems: MenuItemSpec[];
 
   // Commands issued before the window exists are delivered on attach.
   private pendingCommands: Array<Parameters<PetWindow['send']>[0]> = [];
@@ -189,6 +203,8 @@ export class Pet {
       platform?: string;
       clickThrough?: ClickThroughMode;
       throwAcrossScreens?: boolean;
+      throwSensitivity?: ThrowSensitivity;
+      menu?: MenuItemSpec[];
     },
   ) {
     this.config = config;
@@ -197,22 +213,36 @@ export class Pet {
     this.platform = defaults.platform ?? process.platform;
     this.animationFormat = config.animationFormat ?? 'auto';
     this.clickThroughMode = normalizeClickThroughMode(config.clickThrough ?? defaults.clickThrough ?? 'auto');
-    this.physicsMerged = { ...DEFAULT_PHYSICS, ...(defaults.physics ?? {}), ...(config.physics ?? {}) };
     this.throwAcrossScreens = resolveThrowAcrossScreens(config, defaults);
+    this.throwSensitivity = resolveThrowSensitivity(config, defaults);
+    this.physicsMerged = {
+      ...DEFAULT_PHYSICS,
+      ...(defaults.physics ?? {}),
+      ...(config.physics ?? {}),
+      throwSensitivity: this.throwSensitivity,
+    };
+    const initialMenu = config.menu !== undefined ? config.menu : defaults.menu;
+    this.menuItems = initialMenu ? cloneMenuItems(initialMenu) : [];
+    this.configuredSize = Math.max(MIN_PET_SIZE, Math.round(config.size ?? PET_SIZE_REF));
     const primaryIndex = defaults.primaryIndex ?? 0;
+    this.primaryIndex = primaryIndex;
     const resolved = resolveMonitorsForPlatform(defaults.monitors, this.platform, primaryIndex);
     const geometry = buildGeometry(resolved.monitors);
     this.logicalSpace = resolved.logicalSpace;
     this.displayScale = resolved.displayScale;
     const fontSize = config.font?.size ?? 15;
     const baseSize = (config.size ?? 462) / this.displayScale;
+    const allowNegWinY = !this.logicalSpace && this.platform !== 'darwin';
     this.metrics = computeWindowMetrics({
       size: baseSize,
       fontSize: fontSize / this.displayScale,
       hitBox: config.hitBox,
+      topMargin: compactTopMarginForPlatform(baseSize, this.platform, this.logicalSpace),
     });
     const home = computeHome(config.position, baseSize, geometry, primaryIndex, {
       topAllow: this.metrics.topAllow,
+      allowNegativeWinY: allowNegWinY,
+      marginT: this.metrics.marginT,
     });
     const preferredFormat = preferredVideoFormat(this.platform, this.animationFormat);
     const defaultExt = defaultVideoExtension(this.platform, this.animationFormat);
@@ -258,8 +288,10 @@ export class Pet {
       defaultExt,
       assetMap: Object.keys(assetMap).length > 0 ? assetMap : undefined,
       throwAcrossScreens: this.throwAcrossScreens,
+      throwSensitivity: this.throwSensitivity,
       logicalSpace: this.logicalSpace,
       motionScale: this.displayScale,
+      allowNegativeWinY: allowNegWinY,
     });
   }
 
@@ -323,6 +355,7 @@ export class Pet {
         this.emit('throw-end', payload as unknown as { x: number; y: number; reason: string });
         return;
       case 'drag-start':
+        this.customPositioned = true;
         this.pose.dragging = true;
         // User takeover: any active lock is dropped immediately.
         if (this.lockId) this.doReleaseLock('takeover');
@@ -490,6 +523,7 @@ export class Pet {
    * monitor hull). `mode`: `instant` teleports, `spring` chases, `line` tweens.
    */
   moveTo(x: number, y: number, options: MoveToOptions = {}): void {
+    this.customPositioned = true;
     this.send({
       t: 'move',
       x: clamp01(x),
@@ -520,13 +554,37 @@ export class Pet {
     return this.throwAcrossScreens;
   }
 
+  /**
+   * Adjust drag-to-throw sensitivity at runtime:
+   * - Positive number (default `1`): higher = easier to trigger throw, lower = harder.
+   * - `false` or `0`: disable drag-to-throw (programmatic `throwAt()` still works).
+   */
+  setThrowSensitivity(sensitivity: ThrowSensitivity): void {
+    const next = normalizeThrowSensitivity(sensitivity, DEFAULT_THROW_SENSITIVITY);
+    this.throwSensitivity = next;
+    this.physicsMerged = { ...this.physicsMerged, throwSensitivity: next };
+    this.rendererConfig = {
+      ...this.rendererConfig,
+      throwSensitivity: next,
+      physics: this.physicsMerged,
+    };
+    this.send({ t: 'throw-sensitivity', sensitivity: next });
+  }
+
+  /** Current normalized drag-to-throw sensitivity (`0` = disabled, `> 0` = enabled). */
+  getThrowSensitivity(): number {
+    return this.throwSensitivity;
+  }
+
   /** Return to the configured home position (corner placement). */
   goHome(): void {
+    this.customPositioned = false;
     this.send({ t: 'home' });
   }
 
   /** Move the pet box top-left to an absolute physical-pixel position. */
   setPosition(x: number, y: number): void {
+    this.customPositioned = true;
     const hull = this.rendererConfig.geometry.hull;
     const size = this.rendererConfig.size;
     const h = (size * 9) / 16;
@@ -536,6 +594,86 @@ export class Pet {
       y: (y + h / 2 - hull.y) / hull.height,
       mode: 'instant',
     });
+  }
+
+  /**
+   * Resize the pet animation canvas width in px (height follows 16:9).
+   * Safe to call before or after `app.start()`.
+   *
+   * ```ts
+   * pet.setSize(320);                          // resize around center
+   * pet.setSize(240, { anchor: 'top-left' }); // keep top-left anchored
+   * ```
+   */
+  setSize(size: number, options: SetSizeOptions = {}): void {
+    if (!Number.isFinite(size) || size <= 0) {
+      throw new RangeError(`webview-pet: invalid pet size "${size}" (expected a positive finite number)`);
+    }
+    const next = Math.max(MIN_PET_SIZE, Math.round(size));
+    if (next === this.configuredSize && this.config.size === next) return;
+    const anchor = options.anchor ?? 'center';
+    const oldBaseSize = this.rendererConfig.size;
+    const oldCanvasH = (oldBaseSize * 9) / 16;
+    this.configuredSize = next;
+    (this.config as { size?: number }).size = next;
+
+    const baseSize = next / this.displayScale;
+    const fontSize = this.rendererConfig.font.size / this.displayScale;
+    const geometry = this.rendererConfig.geometry;
+    const allowNegWinY = !this.logicalSpace && this.platform !== 'darwin';
+    this.metrics = computeWindowMetrics({
+      size: baseSize,
+      fontSize,
+      hitBox: this.config.hitBox,
+      topMargin: compactTopMarginForPlatform(baseSize, this.platform, this.logicalSpace),
+    });
+    const nextHome = computeHome(this.config.position, baseSize, geometry, this.primaryIndex, {
+      topAllow: this.metrics.topAllow,
+      allowNegativeWinY: allowNegWinY,
+      marginT: this.metrics.marginT,
+    });
+    this.rendererConfig = {
+      ...this.rendererConfig,
+      size: baseSize,
+      window: {
+        width: this.metrics.width,
+        height: this.metrics.height,
+        marginL: this.metrics.marginL,
+        marginT: this.metrics.marginT,
+        marginR: this.metrics.marginR,
+        marginB: this.metrics.marginB,
+        bottomPad: this.metrics.bottomPad,
+        topAllow: this.metrics.topAllow,
+        allowNegativeWinY: allowNegWinY,
+      },
+      home: nextHome,
+    };
+
+    if (!this.window) return;
+
+    const newCanvasH = (baseSize * 9) / 16;
+    const curX = this.window.boxX;
+    const curY = this.window.boxY;
+    const rawX = anchor === 'top-left' ? curX : curX + (oldBaseSize - baseSize) / 2;
+    const rawY = anchor === 'top-left' ? curY : curY + (oldCanvasH - newCanvasH) / 2;
+    const clamped = clampBoxToRegion({
+      areas: geometry.areas,
+      panels: geometry.panels,
+      x: rawX,
+      y: rawY,
+      size: baseSize,
+      sideAllow: this.metrics.sideAllow,
+      topAllow: this.metrics.topAllow,
+      marginT: this.metrics.marginT,
+      allowNegativeWinY: allowNegWinY,
+      allowCross: false,
+    });
+    this.window.applySize(this.rendererConfig, this.metrics, clamped.x, clamped.y);
+  }
+
+  /** Current configured pet canvas width in px (default 462). */
+  getSize(): number {
+    return this.configuredSize;
   }
 
   /** Current pose: normalized position + facing + state flags. */
@@ -704,31 +842,34 @@ export class Pet {
 
   // ── Menus ──────────────────────────────────────────────────────────────────
 
-  /** Replace the custom context-menu items (built-in items stay). */
+  /** Replace all context-menu items (empty by default; clicks fire `menu-click`). */
   setMenuItems(items: MenuItemSpec[]): void {
-    this.menuItems = items.slice();
+    this.menuItems = cloneMenuItems(items);
     this.sendMenuModel();
   }
 
-  /** Add or replace one custom menu item. */
+  /** Add or replace one context-menu item by id. */
   addMenuItem(item: MenuItemSpec): void {
     const idx = this.menuItems.findIndex((i) => i.id === item.id);
-    if (idx >= 0) this.menuItems[idx] = item;
-    else this.menuItems.push(item);
+    const copy = cloneMenuItem(item);
+    if (idx >= 0) this.menuItems[idx] = copy;
+    else this.menuItems.push(copy);
     this.sendMenuModel();
   }
 
-  /** Remove a custom menu item by id. */
+  /** Remove one context-menu item by id. */
   removeMenuItem(id: string): void {
     this.menuItems = this.menuItems.filter((i) => i.id !== id);
     this.sendMenuModel();
   }
 
+  /** Current configured context-menu items. */
+  getMenuItems(): MenuItemSpec[] {
+    return cloneMenuItems(this.menuItems);
+  }
+
   private sendMenuModel(): void {
-    const nodes = this.menuItems
-      .filter((i) => i.enabled !== false)
-      .map((i) => ({ id: i.id, label: i.label, group: i.group }));
-    this.send({ t: 'menu', items: nodes });
+    this.send({ t: 'menu', items: toMenuNodes(this.menuItems) });
   }
 
   // ── Misc ───────────────────────────────────────────────────────────────────
@@ -746,18 +887,23 @@ export class Pet {
   /** Recompute geometry after monitor topology changed (called by PetApp). */
   /** @internal */
   applyMonitors(monitors: MonitorLike[], primaryIndex = 0): void {
+    this.primaryIndex = primaryIndex;
     const resolved = resolveMonitorsForPlatform(monitors, this.platform, primaryIndex);
     const geometry = buildGeometry(resolved.monitors);
     this.logicalSpace = resolved.logicalSpace;
     this.displayScale = resolved.displayScale;
     const baseSize = (this.config.size ?? 462) / this.displayScale;
+    const allowNegWinY = !this.logicalSpace && this.platform !== 'darwin';
     this.metrics = computeWindowMetrics({
       size: baseSize,
       fontSize: this.rendererConfig.font.size / this.displayScale,
       hitBox: this.config.hitBox,
+      topMargin: compactTopMarginForPlatform(baseSize, this.platform, this.logicalSpace),
     });
     const home = computeHome(this.config.position, baseSize, geometry, primaryIndex, {
       topAllow: this.metrics.topAllow,
+      allowNegativeWinY: allowNegWinY,
+      marginT: this.metrics.marginT,
     });
     this.rendererConfig = {
       ...this.rendererConfig,
@@ -773,12 +919,32 @@ export class Pet {
         marginB: this.metrics.marginB,
         bottomPad: this.metrics.bottomPad,
         topAllow: this.metrics.topAllow,
+        allowNegativeWinY: allowNegWinY,
       },
       throwAcrossScreens: this.throwAcrossScreens,
+      throwSensitivity: this.throwSensitivity,
       logicalSpace: this.logicalSpace,
       motionScale: this.displayScale,
     };
-    this.window?.updateGeometry(this.rendererConfig, this.metrics, this.window.boxX, this.window.boxY);
+    let nextBoxX = this.window ? this.window.boxX : 0;
+    let nextBoxY = this.window ? this.window.boxY : 0;
+    if (this.window) {
+      const clamped = clampBoxToRegion({
+        areas: geometry.areas,
+        panels: geometry.panels,
+        x: nextBoxX,
+        y: nextBoxY,
+        size: baseSize,
+        sideAllow: this.metrics.sideAllow,
+        topAllow: this.metrics.topAllow,
+        marginT: this.metrics.marginT,
+        allowNegativeWinY: allowNegWinY,
+        allowCross: false,
+      });
+      nextBoxX = clamped.x;
+      nextBoxY = clamped.y;
+    }
+    this.window?.updateGeometry(this.rendererConfig, this.metrics, nextBoxX, nextBoxY);
   }
 
   /** Recompute geometry after monitor topology changed (called by PetApp). */
@@ -814,6 +980,15 @@ function clamp01(v: number): number {
   return Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0));
 }
 
+/**
+ * On Windows, keep the top window margin compact so the pet can sit right below
+ * a top bar / taskbar while keeping native `winY >= area.y` (never `winY <= 0`).
+ */
+function compactTopMarginForPlatform(baseSize: number, platform: string, logicalSpace: boolean): number | undefined {
+  if (logicalSpace || platform !== 'win32') return undefined;
+  return Math.max(4, Math.round(baseSize * 0.015));
+}
+
 function resolveThrowAcrossScreens(
   config: PetConfig,
   defaults: { physics?: Partial<PhysicsParams>; throwAcrossScreens?: boolean },
@@ -822,6 +997,25 @@ function resolveThrowAcrossScreens(
   if (defaults.throwAcrossScreens !== undefined) return Boolean(defaults.throwAcrossScreens);
   const confine = config.physics?.confineToScreen ?? defaults.physics?.confineToScreen ?? DEFAULT_PHYSICS.confineToScreen;
   return !confine;
+}
+
+function resolveThrowSensitivity(
+  config: PetConfig,
+  defaults: { physics?: Partial<PhysicsParams>; throwSensitivity?: ThrowSensitivity },
+): number {
+  if (config.throwSensitivity !== undefined) {
+    return normalizeThrowSensitivity(config.throwSensitivity, DEFAULT_THROW_SENSITIVITY);
+  }
+  if (config.physics?.throwSensitivity !== undefined) {
+    return normalizeThrowSensitivity(config.physics.throwSensitivity, DEFAULT_THROW_SENSITIVITY);
+  }
+  if (defaults.throwSensitivity !== undefined) {
+    return normalizeThrowSensitivity(defaults.throwSensitivity, DEFAULT_THROW_SENSITIVITY);
+  }
+  if (defaults.physics?.throwSensitivity !== undefined) {
+    return normalizeThrowSensitivity(defaults.physics.throwSensitivity, DEFAULT_THROW_SENSITIVITY);
+  }
+  return DEFAULT_THROW_SENSITIVITY;
 }
 
 function resolveClickSound(clickSound: boolean | string | undefined): string | null {
@@ -835,6 +1029,33 @@ function resolveClickSound(clickSound: boolean | string | undefined): string | n
 function resolveImage(image: string | undefined): string | undefined {
   if (!image) return undefined;
   return image.startsWith('http') || image.startsWith('pet://') ? image : 'local/' + encodeURIComponent(image);
+}
+
+function cloneMenuItem(item: MenuItemSpec): MenuItemSpec {
+  return {
+    ...item,
+    ...(item.children !== undefined ? { children: cloneMenuItems(item.children) } : {}),
+  };
+}
+
+function cloneMenuItems(items: MenuItemSpec[]): MenuItemSpec[] {
+  return items.map(cloneMenuItem);
+}
+
+function toMenuNodes(items: MenuItemSpec[]): MenuNode[] {
+  const out: MenuNode[] = [];
+  for (const item of items) {
+    if (item.enabled === false) continue;
+    const node: MenuNode = { id: item.id, label: item.label };
+    if (item.group !== undefined) node.group = item.group;
+    if (item.children !== undefined) {
+      const kids = toMenuNodes(item.children);
+      if (kids.length === 0) continue;
+      node.children = kids;
+    }
+    out.push(node);
+  }
+  return out;
 }
 
 function listAssetFiles(assetsDir: string): Set<string> {

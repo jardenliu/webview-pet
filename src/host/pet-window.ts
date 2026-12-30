@@ -8,14 +8,17 @@ import {
   normalizeClickThroughMode,
 } from '../shared/click-through.js';
 import {
+  CLICK_THROUGH_HYSTERESIS_PX,
   HOVER_RELEASE_MS,
   MACOS_PET_WINDOW_LEVEL,
+  POINTER_POLL_FAST_MS,
   POINTER_POLL_MS,
   TASKBAR_WATCHDOG_MS,
   TOPMOST_WATCHDOG_MS,
   buildMacOSCollectionBehavior,
 } from '../shared/constants.js';
-import type { ClickThroughMode, HostCommand, RendererConfig } from '../shared/types.js';
+import { minWindowTopY, resolveRect } from '../shared/physics.js';
+import type { ClickThroughMode, HostCommand, RendererConfig, ScreenWorkArea } from '../shared/types.js';
 import { createAssetHandler, type AssetContext } from './assets.js';
 import type { WindowMetrics } from './geometry.js';
 import {
@@ -28,7 +31,7 @@ import {
 } from './macos-window.js';
 
 export interface PetWindowCallbacks {
-  onReady(): void;
+  onReady(screenWorkArea?: ScreenWorkArea): void;
   onEvent(type: string, payload: Record<string, unknown>): void;
   onClose(event: { preventDefault(): void; defaultPrevented: boolean }): void;
 }
@@ -70,6 +73,68 @@ type NativeWebview = import('@webviewjs/webview').Webview;
 const jsString = (value: unknown): string =>
   JSON.stringify(value).replace(/[\u2028\u2029]/g, (c) => '\\u' + c.charCodeAt(0).toString(16));
 
+interface WinUser32Symbols {
+  GetAsyncKeyState: (vKey: number) => number;
+}
+
+let cachedWinUser32: WinUser32Symbols | null | undefined;
+
+function getWinUser32(): WinUser32Symbols | null {
+  if (cachedWinUser32 !== undefined) return cachedWinUser32;
+  if (process.platform !== 'win32') {
+    cachedWinUser32 = null;
+    return null;
+  }
+  try {
+    const getBuiltin = (process as unknown as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule;
+    const ffi =
+      typeof getBuiltin === 'function'
+        ? (getBuiltin('bun:ffi') as
+            | {
+                dlopen?: (
+                  path: string,
+                  defs: Record<string, unknown>,
+                ) => { symbols: Record<string, unknown> };
+              }
+            | undefined)
+        : undefined;
+    if (ffi && typeof ffi.dlopen === 'function') {
+      const lib = ffi.dlopen('user32.dll', {
+        GetAsyncKeyState: { args: ['i32'], returns: 'i16' },
+      });
+      const fn = lib.symbols.GetAsyncKeyState;
+      if (typeof fn === 'function') {
+        const call = fn as (vk: number) => number;
+        cachedWinUser32 = {
+          GetAsyncKeyState: (vk: number) => Number(call(vk)),
+        };
+        return cachedWinUser32;
+      }
+      cachedWinUser32 = null;
+      return null;
+    }
+  } catch {
+    /* graceful fallback when running under Node.js */
+  }
+  cachedWinUser32 = null;
+  return null;
+}
+
+/** On Windows, fast non-blocking check whether any primary mouse button is currently held down. */
+export function isWindowsMouseButtonDown(): boolean {
+  const u32 = getWinUser32();
+  if (!u32) return false;
+  try {
+    return (
+      (u32.GetAsyncKeyState(0x01) & 0x8000) !== 0 ||
+      (u32.GetAsyncKeyState(0x02) & 0x8000) !== 0 ||
+      (u32.GetAsyncKeyState(0x04) & 0x8000) !== 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class PetWindow {
   readonly win: NativeWindow;
   readonly webview: NativeWebview;
@@ -82,6 +147,7 @@ export class PetWindow {
   private ready = false;
   private disposed = false;
   private hidden = false;
+  private dragging = false;
 
   // Click-through policy state
   private clickThrough: ClickThroughMode;
@@ -90,6 +156,7 @@ export class PetWindow {
   private inputRects: Array<{ x: number; y: number; width: number; height: number }> = [];
   private hoverTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private pollIntervalMs = 0;
   private taskbarTimer: ReturnType<typeof setInterval> | null = null;
   private topmostTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -100,6 +167,7 @@ export class PetWindow {
   boxY: number;
   private lastRequestedWinX: number;
   private lastRequestedWinY: number;
+  private recentRequestedPos: Array<{ x: number; y: number; at: number }> = [];
   private macOSUnconstrained = false;
   private useLogicalPos: boolean;
 
@@ -176,27 +244,43 @@ export class PetWindow {
     webview.onIpcMessage((message) => this.handleIpc(message));
     win.on('close', (event) => this.cb.onClose(event));
     win.on('move', (e) => {
+      let nextWinX: number;
+      let nextWinY: number;
       if (this.useLogicalPos) {
         const actual = getMacOSWindowPosition(this.win.getNativeHandle());
         if (actual) {
-          this.winX = Math.round(actual.x);
-          this.winY = Math.round(actual.y);
+          nextWinX = Math.round(actual.x);
+          nextWinY = Math.round(actual.y);
         } else {
           const pos = this.win.getPosition(true);
-          this.winX = Math.round(pos.x);
-          this.winY = Math.round(pos.y);
+          nextWinX = Math.round(pos.x);
+          nextWinY = Math.round(pos.y);
         }
       } else {
-        this.winX = e.x;
-        this.winY = e.y;
+        nextWinX = e.x;
+        nextWinY = e.y;
       }
+      const differsFromLastRequested =
+        Math.abs(nextWinX - this.lastRequestedWinX) >= 2 || Math.abs(nextWinY - this.lastRequestedWinY) >= 2;
+      if (differsFromLastRequested) {
+        // Guard against asynchronous queued WM_MOVE events from earlier drag/throw frames
+        // arriving after a newer move-window request and overwriting the window backwards.
+        const now = Date.now();
+        const isStaleQueuedMove = this.recentRequestedPos.some(
+          (p, idx) =>
+            idx < this.recentRequestedPos.length - 1 &&
+            now - p.at <= 500 &&
+            Math.abs(p.x - nextWinX) <= 1 &&
+            Math.abs(p.y - nextWinY) <= 1,
+        );
+        if (isStaleQueuedMove) return;
+      }
+      this.winX = nextWinX;
+      this.winY = nextWinY;
       this.syncBoxFromWindow();
       // If the OS shifted or clamped the window away from what was last requested,
       // sync the actual box position back to the renderer so coordinates never drift.
-      if (
-        this.ready &&
-        (Math.abs(this.winX - this.lastRequestedWinX) >= 2 || Math.abs(this.winY - this.lastRequestedWinY) >= 2)
-      ) {
+      if (this.ready && differsFromLastRequested) {
         this.lastRequestedWinX = this.winX;
         this.lastRequestedWinY = this.winY;
         this.dispatchNow({ t: 'window-pos', x: this.boxX, y: this.boxY });
@@ -226,14 +310,43 @@ export class PetWindow {
     this.win.setPosition(x, y, false);
   }
 
+  private recordRequestedPosition(x: number, y: number): void {
+    this.recentRequestedPos.push({ x, y, at: Date.now() });
+    if (this.recentRequestedPos.length > 20) {
+      this.recentRequestedPos.splice(0, this.recentRequestedPos.length - 20);
+    }
+  }
+
+  /**
+   * On Windows/Linux (non-logicalSpace), never allow the native window top edge `winY`
+   * to drop below `minWindowTopY` (e.g. `area.y` when a top bar/taskbar is present),
+   * preventing desktop top bars (like MyDock) from snapping the window down on release.
+   */
+  private clampWinTopY(winX: number, winY: number): number {
+    if (this.useLogicalPos || this.platform === 'darwin' || this.config.window.allowNegativeWinY === false) {
+      return winY;
+    }
+    const areas = this.config.geometry.areas;
+    if (!areas.length) return Math.max(2, winY);
+    const cx = winX + this.opts.metrics.marginL + this.opts.metrics.canvasW / 2;
+    const cy = winY + this.opts.metrics.marginT + this.opts.metrics.canvasH / 2;
+    const area = resolveRect(areas, cx, cy) ?? areas[0]!;
+    const idx = areas.indexOf(area);
+    const panels = this.config.geometry.panels;
+    const panel = panels.length === areas.length ? panels[idx] ?? area : area;
+    return Math.max(winY, minWindowTopY(area, panel));
+  }
+
   /** Move the window so the pet box top-left lands on the given coordinates. */
   moveBoxTo(x: number, y: number): void {
     this.boxX = Math.round(x);
     this.boxY = Math.round(y);
     this.winX = this.boxX - this.opts.metrics.marginL;
-    this.winY = this.boxY - this.opts.metrics.marginT;
+    this.winY = this.clampWinTopY(this.winX, this.boxY - this.opts.metrics.marginT);
+    this.boxY = this.winY + this.opts.metrics.marginT;
     this.lastRequestedWinX = this.winX;
     this.lastRequestedWinY = this.winY;
+    this.recordRequestedPosition(this.winX, this.winY);
     this.setNativePosition(this.winX, this.winY);
   }
 
@@ -275,22 +388,28 @@ export class PetWindow {
       return;
     }
     switch (type) {
-      case 'ready':
+      case 'ready': {
         this.ready = true;
+        const workArea = payload.screenWorkArea as ScreenWorkArea | undefined;
         this.flush();
-        this.cb.onReady();
+        this.cb.onReady(workArea);
         return;
+      }
       case 'move-window': {
         const x = Math.round(Number(payload.x));
-        const y = Math.round(Number(payload.y));
-        if (Number.isFinite(x) && Number.isFinite(y)) {
+        const rawY = Math.round(Number(payload.y));
+        if (Number.isFinite(x) && Number.isFinite(rawY)) {
+          const y = this.clampWinTopY(x, rawY);
           this.boxX = x + this.opts.metrics.marginL;
           this.boxY = y + this.opts.metrics.marginT;
-          this.winX = x;
-          this.winY = y;
-          this.lastRequestedWinX = x;
-          this.lastRequestedWinY = y;
-          this.setNativePosition(x, y);
+          if (x !== this.winX || y !== this.winY || x !== this.lastRequestedWinX || y !== this.lastRequestedWinY) {
+            this.winX = x;
+            this.winY = y;
+            this.lastRequestedWinX = x;
+            this.lastRequestedWinY = y;
+            this.recordRequestedPosition(x, y);
+            this.setNativePosition(x, y);
+          }
         }
         return;
       }
@@ -322,7 +441,13 @@ export class PetWindow {
         this.cb.onEvent(type, payload);
         return;
       case 'drag-start':
+        this.dragging = true;
         this.flight = null;
+        this.cb.onEvent(type, payload);
+        return;
+      case 'drag-end':
+        this.dragging = false;
+        this.evaluateInteractive();
         this.cb.onEvent(type, payload);
         return;
       default:
@@ -338,10 +463,13 @@ export class PetWindow {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    this.pollIntervalMs = 0;
   }
 
-  private startPointerPolling(): void {
-    if (this.pollTimer) return;
+  private startPointerPolling(intervalMs = POINTER_POLL_MS): void {
+    if (this.pollTimer && this.pollIntervalMs === intervalMs) return;
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.pollIntervalMs = intervalMs;
     this.pollTimer = setInterval(() => {
       if (this.disposed) return;
       try {
@@ -349,7 +477,7 @@ export class PetWindow {
       } catch {
         /* window may be gone */
       }
-    }, POINTER_POLL_MS);
+    }, intervalMs);
     this.pollTimer.unref?.();
   }
 
@@ -367,7 +495,7 @@ export class PetWindow {
     }
     // `'auto'`: start click-through, poll cursor position to enable input over body/menus.
     this.setInteractive(!initialIgnoreCursorEvents('auto'), true);
-    this.startPointerPolling();
+    this.startPointerPolling(POINTER_POLL_MS);
     this.evaluateInteractive(true);
   }
 
@@ -405,15 +533,57 @@ export class PetWindow {
     }
   }
 
-  private cursorInHit(): boolean {
-    const cursor = this.getCursorPosition();
+  private getWindowOrigin(): { x: number; y: number } {
+    if (this.useLogicalPos) {
+      return { x: this.winX, y: this.winY };
+    }
+    try {
+      const p = this.win.getPosition(false);
+      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+        this.winX = Math.round(p.x);
+        this.winY = Math.round(p.y);
+        return { x: this.winX, y: this.winY };
+      }
+    } catch {
+      /* disposed */
+    }
+    return { x: this.winX, y: this.winY };
+  }
+
+  private cursorNearWindow(
+    cursor: { x: number; y: number } | null,
+    origin: { x: number; y: number },
+    pad: number,
+  ): boolean {
     if (!cursor) return false;
-    const relX = cursor.x - this.winX;
-    const relY = cursor.y - this.winY;
+    const w = this.opts.metrics.width;
+    const h = this.opts.metrics.height;
+    const relX = cursor.x - origin.x;
+    const relY = cursor.y - origin.y;
+    return relX >= -pad && relX <= w + pad && relY >= -pad && relY <= h + pad;
+  }
+
+  private cursorInHit(cursor = this.getCursorPosition(), origin = this.getWindowOrigin()): boolean {
+    if (!cursor) return false;
+    const relX = cursor.x - origin.x;
+    const relY = cursor.y - origin.y;
+    const pad = this.interactive ? CLICK_THROUGH_HYSTERESIS_PX : 0;
     const r = this.opts.metrics.hitRect;
-    if (relX >= r.x && relX <= r.x + r.w && relY >= r.y && relY <= r.y + r.h) return true;
+    if (
+      relX >= r.x - pad &&
+      relX <= r.x + r.w + pad &&
+      relY >= r.y - pad &&
+      relY <= r.y + r.h + pad
+    ) {
+      return true;
+    }
     for (const rect of this.inputRects) {
-      if (relX >= rect.x && relX <= rect.x + rect.width && relY >= rect.y && relY <= rect.y + rect.height) {
+      if (
+        relX >= rect.x - pad &&
+        relX <= rect.x + rect.width + pad &&
+        relY >= rect.y - pad &&
+        relY <= rect.y + rect.height + pad
+      ) {
         return true;
       }
     }
@@ -431,7 +601,30 @@ export class PetWindow {
       this.setInteractive(!fixed, force);
       return;
     }
-    const want = this.busy || this.cursorInHit();
+    const cursor = this.getCursorPosition();
+    const origin = this.getWindowOrigin();
+    const mouseDown = isWindowsMouseButtonDown();
+    const nearWin = this.cursorNearWindow(cursor, origin, 32);
+    const r = this.opts.metrics.hitRect;
+    const relX = cursor ? cursor.x - origin.x : NaN;
+    const relY = cursor ? cursor.y - origin.y : NaN;
+    const nearHit =
+      Number.isFinite(relX) &&
+      Number.isFinite(relY) &&
+      relX >= r.x - 64 &&
+      relX <= r.x + r.w + 64 &&
+      relY >= r.y - 64 &&
+      relY <= r.y + r.h + 64;
+    const desiredPoll = nearHit ? POINTER_POLL_FAST_MS : nearWin ? 20 : POINTER_POLL_MS;
+    if (!this.interactive && this.pollIntervalMs !== desiredPoll) {
+      this.startPointerPolling(desiredPoll);
+    }
+
+    const want =
+      this.busy ||
+      this.dragging ||
+      this.cursorInHit(cursor, origin) ||
+      (mouseDown && nearWin);
     if (want) {
       if (this.hoverTimer) {
         clearTimeout(this.hoverTimer);
@@ -441,18 +634,35 @@ export class PetWindow {
       return;
     }
     if (!this.interactive && !force) return;
-    // Dwell before releasing: keeps click-drag sequences across the margin sane.
+    // Never enable WS_EX_TRANSPARENT while a mouse button is currently held down.
+    if (mouseDown) {
+      if (this.hoverTimer) {
+        clearTimeout(this.hoverTimer);
+        this.hoverTimer = null;
+      }
+      return;
+    }
+    // Dwell before releasing: keeps click-drag sequences across the margin and post-menu transitions sane.
     if (this.hoverTimer) return;
     const releaseMs = force ? 0 : Math.max(0, this.opts.hoverReleaseMs ?? HOVER_RELEASE_MS);
     if (releaseMs === 0) {
-      if (this.disposed || this.busy || this.cursorInHit()) return;
+      if (this.disposed || this.busy || this.dragging || isWindowsMouseButtonDown() || this.cursorInHit()) return;
       this.setInteractive(false, true);
       return;
     }
     this.hoverTimer = setTimeout(
       () => {
         this.hoverTimer = null;
-        if (this.disposed || this.clickThrough !== 'auto' || this.busy || this.cursorInHit()) return;
+        if (
+          this.disposed ||
+          this.clickThrough !== 'auto' ||
+          this.busy ||
+          this.dragging ||
+          isWindowsMouseButtonDown() ||
+          this.cursorInHit()
+        ) {
+          return;
+        }
         this.setInteractive(false);
       },
       releaseMs,
@@ -573,6 +783,18 @@ export class PetWindow {
     this.send({ t: 'set-config', config });
   }
 
+  applySize(config: RendererConfig, metrics: WindowMetrics, x: number, y: number): void {
+    if (this.disposed) return;
+    this.config = config;
+    (this.opts as { config: RendererConfig }).config = config;
+    (this.opts as { metrics: WindowMetrics }).metrics = metrics;
+    this.useLogicalPos = Boolean(config.logicalSpace || (this.platform === 'darwin' && isMacOSLogicalCoordinateAvailable()));
+    this.win.setSize(Math.round(metrics.width), Math.round(metrics.height), this.useLogicalPos);
+    this.moveBoxTo(x, y);
+    this.send({ t: 'resize', config, x: Math.round(x), y: Math.round(y) });
+    this.evaluateInteractive(true);
+  }
+
   updateGeometry(config: RendererConfig, metrics: WindowMetrics, x: number, y: number): void {
     this.config = config;
     (this.opts as { config: RendererConfig }).config = config;
@@ -582,6 +804,7 @@ export class PetWindow {
     this.moveBoxTo(x, y);
     this.send({ t: 'geometry', geometry: config.geometry, home: config.home });
     this.send({ t: 'set-config', config });
+    this.evaluateInteractive(true);
   }
 
   show(): void {

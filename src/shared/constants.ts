@@ -27,8 +27,14 @@ export const DEFAULT_HIT_BOX = { x0: 200, y0: 50, x1: 440, y1: 335 } as const;
 /** Click cursor-near-edge release delay before click-through resumes. */
 export const HOVER_RELEASE_MS = 400;
 
-/** Click-through decision polling interval (ms). */
-export const POINTER_POLL_MS = 60;
+/** Click-through decision polling interval when cursor is away from the window (ms). */
+export const POINTER_POLL_MS = 40;
+
+/** Fast click-through polling interval when cursor is inside or near the pet window (ms). */
+export const POINTER_POLL_FAST_MS = 5;
+
+/** Extra hysteresis margin (physical px) around hit/input rects while already interactive. */
+export const CLICK_THROUGH_HYSTERESIS_PX = 12;
 
 // ── Drag spring ──────────────────────────────────────────────────────────────
 
@@ -38,14 +44,35 @@ export const SPRING_K = 200;
 /** Drag spring damping; ζ = c/(2√k) ≈ 1.06, overdamped, no overshoot. */
 export const SPRING_C = 30;
 
+/** Active drag-follow spring stiffness (critically damped, snappy & near-zero release lag). */
+export const DRAG_SPRING_K = 4800;
+
+/** Active drag-follow spring damping; ζ = c/(2√k) ≈ 1.00, zero overshoot & minimal release lag. */
+export const DRAG_SPRING_C = 138;
+
 /** Pointer trail retention window (ms) used for release-velocity estimation. */
 export const TRAIL_KEEP_MS = 200;
 
 /** Release velocity estimation window (ms). */
-export const RELEASE_WINDOW_MS = 150;
+export const RELEASE_WINDOW_MS = 100;
 
-/** A pause longer than this before release means "set down gently". */
-export const RELEASE_STALE_MS = 150;
+/** Trailing sub-window (ms) right up to release used to detect braking / stopping. */
+export const RECENT_VELOCITY_WINDOW_MS = 60;
+
+/** A pause longer than this before release means "set down gently" (ms). */
+export const RELEASE_STALE_MS = 75;
+
+/** Trailing stillness (ms) tolerated at full speed before throw speed starts decaying (ms). */
+export const RELEASE_IDLE_GRACE_MS = 12;
+
+/** If pointer stayed still at release coords for at least this long before pointerup, do not throw (ms). */
+export const RELEASE_IDLE_MS = 30;
+
+/** Deceleration ratio below which a braking release is treated as a gentle set-down. */
+export const RELEASE_DECEL_RATIO = 0.58;
+
+/** Minimum net movement distance inside the release window to qualify as a throw (CSS px). */
+export const MIN_THROW_DRAG_DIST = 42;
 
 /** Windows shorter than this cannot be estimated (ms). */
 export const MIN_SPAN_MS = 20;
@@ -53,20 +80,23 @@ export const MIN_SPAN_MS = 20;
 /** Minimum dt (ms) between speed segments; filters jitter from high-rate mice. */
 export const SEG_MIN_DT_MS = 8;
 
-/** Below this speed a release is not a throw (px/s). */
-export const DEAD_ZONE_SPEED = 500;
+/** Below this release speed a drag release is a gentle set-down, not a throw (CSS px/s). */
+export const DEAD_ZONE_SPEED = 1450;
 
 /** Soft throw speed cap (px/s): cap×(1-e^(-s/cap)), monotonic, asymptotic. */
 export const MAX_THROW_SPEED = 3600;
 
 /** Release speed = endpoint average×(1-w) + window peak×w. */
-export const PEAK_WEIGHT = 0.5;
+export const PEAK_WEIGHT = 0.25;
 
 /** Reference acceleration (px/s²) for the late-acceleration gain. */
 export const ACCEL_REF = 8000;
 
-/** Maximum late-acceleration gain (60 %). */
-export const ACCEL_GAIN_MAX = 0.6;
+/** Maximum late-acceleration gain (35 %). */
+export const ACCEL_GAIN_MAX = 0.35;
+
+/** Default drag-to-throw sensitivity multiplier (`1` = balanced default, `0`/`false` = off). */
+export const DEFAULT_THROW_SENSITIVITY = 1;
 
 // ── Throw physics defaults ───────────────────────────────────────────────────
 
@@ -82,6 +112,7 @@ export const DEFAULT_PHYSICS: PhysicsParams = {
   throwPower: 1,
   petCollision: true,
   confineToScreen: false,
+  throwSensitivity: DEFAULT_THROW_SENSITIVITY,
 };
 
 /** Anchor speed for `throw(angle, power)`: power = 1 → 1200 px/s before the soft cap. */
@@ -126,8 +157,14 @@ export const SUBSTEP_MAX = 64;
 /** Multi-pet collision restitution (≈ 0.5 % energy loss). */
 export const PET_BOUNCE_E = 0.995;
 
-/** Slingshot double-press window (ms). */
+/** Slingshot double-press window measured from a clean click release (ms). */
 export const SLINGSHOT_DOUBLE_MS = 200;
+
+/** Maximum duration of a clean click eligible to arm a slingshot pull (ms). */
+export const SLINGSHOT_MAX_CLICK_MS = 180;
+
+/** Minimum slingshot pull distance as a fraction of pet width. */
+export const SLINGSHOT_MIN_PULL_RATIO = 0.14;
 
 /** Minimum pointer movement (px) before a press becomes a drag. */
 export const DRAG_THRESHOLD = 5;

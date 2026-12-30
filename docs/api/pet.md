@@ -94,6 +94,8 @@ interface ThrowAtOptions {
 ```ts
 pet.setThrowAcrossScreens(enabled: boolean): void; // 运行时切换扔宠物是否跨屏
 pet.getThrowAcrossScreens(): boolean;              // 查询当前配置
+pet.setThrowSensitivity(sensitivity: boolean | number): void; // 运行时调整拖拽抛掷灵敏度（默认 1，越小越难触发，false/0 关闭）
+pet.getThrowSensitivity(): number;                 // 查询当前灵敏度（0 = 关闭，> 0 = 开启）
 ```
 
 ### goHome() / setPosition(x, y) / getPose()
@@ -103,6 +105,21 @@ pet.goHome(): void;                       // 回初始锚点
 pet.setPosition(x: number, y: number): void;  // 物理像素坐标
 pet.getPose(): Pose;                      // { x, y, facing, ... }
 ```
+
+### setSize(size, options?) / getSize()
+
+运行时调整宠物画布宽度（px，高度按 16:9 自动计算），创建 `app.start()` 前后均可调用：
+
+```ts
+pet.setSize(size: number, options?: SetSizeOptions): void;
+pet.getSize(): number; // 当前配置的画布宽 px（默认 462）
+
+interface SetSizeOptions {
+  anchor?: 'center' | 'top-left'; // 默认 'center'：以宠物视觉中心为锚点缩放并自动钳制在可见工作区内
+}
+```
+
+调整时会同步更新窗口尺寸、点击热区、边界反弹范围、气泡定位、初始锚点及随机游走距离缩放。
 
 ## 显示
 
@@ -166,18 +183,24 @@ interface StatusOptions {
 
 ## 菜单
 
+右键菜单默认留空，由调用方通过 `createPet({ menu })` 或下列方法指定与动态增删改：
+
 ```ts
 pet.setMenuItems(items: MenuItemSpec[]): void;  // 全量替换
-pet.addMenuItem(item: MenuItemSpec): void;
-pet.removeMenuItem(id: string): void;
+pet.addMenuItem(item: MenuItemSpec): void;      // 新增或按 id 更新单项
+pet.removeMenuItem(id: string): void;           // 按 id 删除单项
+pet.getMenuItems(): MenuItemSpec[];             // 查询当前菜单项
 
 interface MenuItemSpec {
-  id: string;
-  label: string;
-  group?: string;      // 同组收进子菜单
-  enabled?: boolean;
+  id: string;                  // 点击时通过 menu-click 回传；传 '-' 渲染为分隔线
+  label: string;               // 显示文案（分隔线忽略）
+  group?: string;              // 同组且数量 ≥ 2 时自动收进子菜单
+  children?: MenuItemSpec[];   // 嵌套子菜单项（支持三级及以上任意深度级联）
+  enabled?: boolean;           // false 时隐藏该项
 }
 ```
+
+点击任意叶子菜单项会触发 `menu-click`（`{ menuId }`）；未配置任何可见菜单项时右键不会弹出空菜单框。多级 `children` 在屏幕边角处会自动翻转并并排展开，避免堆叠或裁切。
 
 ## 几何同步
 

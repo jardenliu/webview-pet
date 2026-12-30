@@ -14,6 +14,8 @@ const app = new PetApp(options?);
 interface PetAppOptions {
   physics?: Partial<PhysicsParams>;        // 全局默认物理参数
   throwAcrossScreens?: boolean;             // 扔宠物是否允许跨屏，false 时锁在当前屏反弹（默认 true）
+  throwSensitivity?: boolean | number;      // 全局默认拖拽抛掷灵敏度（正数，越小越难触发；false/0 关闭；默认 1）
+  menu?: MenuItemSpec[];                    // 全局默认右键菜单项（默认留空，可被 PetConfig.menu 覆盖）
   tray?: TrayOptions;                      // 托盘图标与菜单，省略则无托盘
   taskbarWatchdog?: boolean;               // Windows：周期性重申跳过任务栏（默认 true）
   topmostWatchdog?: boolean | number;      // 周期性重申置顶（true=10s，数字=间隔 ms，false 关闭；macOS/Windows 默认 true，Linux 默认 false）

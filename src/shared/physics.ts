@@ -3,16 +3,23 @@
  * gravity integration. Pure functions over coordinates — identical input gives
  * identical output, so the host and the renderer feel the same.
  */
-import type { PhysicsParams, Rect } from './types.js';
+import type { PhysicsParams, Rect, ThrowSensitivity } from './types.js';
 import {
   ACCEL_GAIN_MAX,
   ACCEL_REF,
   DEAD_ZONE_SPEED,
   DEFAULT_PHYSICS,
+  DEFAULT_THROW_SENSITIVITY,
+  DRAG_SPRING_C,
+  DRAG_SPRING_K,
   MAX_STEP_DT,
   MAX_THROW_SPEED,
   MIN_SPAN_MS,
+  MIN_THROW_DRAG_DIST,
   PEAK_WEIGHT,
+  RECENT_VELOCITY_WINDOW_MS,
+  RELEASE_DECEL_RATIO,
+  RELEASE_IDLE_GRACE_MS,
   RELEASE_STALE_MS,
   RELEASE_WINDOW_MS,
   RESTITUTION,
@@ -75,6 +82,32 @@ export const springStep = (
   dt: number,
   power: number = DEFAULT_PHYSICS.throwPower,
 ): number => v + ((target - x) * SPRING_K - v * SPRING_C) * power * dt;
+
+/**
+ * Critically-damped, sub-stepped drag-follow spring integrator.
+ * Advances `(x, v)` toward `target` over `dt` with zero overshoot even on
+ * large frame hitches (`dt` up to 0.1s) and snappy tracking of the pointer.
+ */
+export const dragSpringStep = (
+  x: number,
+  v: number,
+  target: number,
+  dt: number,
+): { x: number; v: number } => {
+  if (!(dt > 0) || !Number.isFinite(dt)) return { x, v };
+  const clampedDt = Math.min(dt, 0.1);
+  const maxSubDt = 1 / 120;
+  const steps = Math.max(1, Math.ceil(clampedDt / maxSubDt));
+  const h = clampedDt / steps;
+  let cx = x;
+  let cv = v;
+  for (let i = 0; i < steps; i++) {
+    const acc = (target - cx) * DRAG_SPRING_K - cv * DRAG_SPRING_C;
+    cv += acc * h;
+    cx += cv * h;
+  }
+  return { x: cx, v: cv };
+};
 
 /** Soft speed cap: cap×(1-e^(-s/cap)). Monotonic, never exceeds the cap. */
 export const softClampSpeed = (speed: number): number => {
@@ -172,14 +205,36 @@ export interface ThrowSpace {
   topAllow?: number;
 }
 
+/**
+ * Minimum safe native window top Y (physical px) inside a display's work area.
+ * When a top bar / taskbar inset exists (`area.y > panel.y`), the native window
+ * top must stay at or below `area.y`; otherwise keep a 2px positive margin so
+ * desktop top-bar guards never treat `winY <= 0` as overlapping the top bar.
+ */
+export const minWindowTopY = (area: Rect, panel?: Rect): number => {
+  const py = panel ? panel.y : area.y;
+  return area.y > py ? area.y : py + 2;
+};
+
 /** Bounds for a pet bounding box on one area. `sideAllow` and `topAllow` let
  *  the transparent strips of the video box hang over the edges so the *body*
- *  touches them accurately. */
-export const throwBoundsIn = (area: Rect, size: number, sideAllow = 0, topAllow = 0): ThrowBounds => {
+ *  touches them accurately. When `allowNegativeWinY` is true (Windows/Linux),
+ *  the box is also clamped so `winY = boxY - marginT` never drops below `minWindowTopY`. */
+export const throwBoundsIn = (
+  area: Rect,
+  size: number,
+  sideAllow = 0,
+  topAllow = 0,
+  opts?: { allowNegativeWinY?: boolean; marginT?: number; panel?: Rect },
+): ThrowBounds => {
   const h = (size * 9) / 16;
+  const rawMinY = area.y - topAllow;
+  const minY = opts?.allowNegativeWinY
+    ? Math.max(rawMinY, minWindowTopY(area, opts.panel) + (opts.marginT ?? 0))
+    : rawMinY;
   return {
     minX: area.x - sideAllow,
-    minY: area.y - topAllow,
+    minY,
     maxX: rectRight(area) - size + sideAllow,
     maxY: rectBottom(area) - h,
   };
@@ -191,13 +246,24 @@ export const throwSpace = (o: {
   size: number;
   sideAllow?: number;
   topAllow?: number;
-}): ThrowSpace => ({
-  bounds: o.areas.map((a) => throwBoundsIn(a, o.size, o.sideAllow ?? 0, o.topAllow ?? 0)),
-  areas: o.areas,
-  panels: o.panels && o.panels.length === o.areas.length ? o.panels : o.areas,
-  size: o.size,
-  topAllow: o.topAllow ?? 0,
-});
+  marginT?: number;
+  allowNegativeWinY?: boolean;
+}): ThrowSpace => {
+  const panels = o.panels && o.panels.length === o.areas.length ? o.panels : o.areas;
+  return {
+    bounds: o.areas.map((a, i) =>
+      throwBoundsIn(a, o.size, o.sideAllow ?? 0, o.topAllow ?? 0, {
+        allowNegativeWinY: o.allowNegativeWinY,
+        marginT: o.marginT,
+        panel: panels[i],
+      }),
+    ),
+    areas: o.areas,
+    panels,
+    size: o.size,
+    topAllow: o.topAllow ?? 0,
+  };
+};
 
 /** Which screen owns the pet: the one under the body center, else the nearest. */
 export const screenOfBox = (space: ThrowSpace, x: number, y: number): number => {
@@ -446,33 +512,108 @@ export const slingshotVelocity = (
 };
 
 /**
+ * Normalize a user-supplied `ThrowSensitivity` value to a finite non-negative number.
+ * - `false` or `<= 0` → `0` (drag-to-throw disabled)
+ * - `true` → `1` (default sensitivity)
+ * - positive finite number → that number
+ * - `undefined` / `NaN` → `fallback` (defaults to `DEFAULT_THROW_SENSITIVITY = 1`)
+ */
+export const normalizeThrowSensitivity = (
+  value: ThrowSensitivity | undefined,
+  fallback: number = DEFAULT_THROW_SENSITIVITY,
+): number => {
+  const safeFallback = Number.isFinite(fallback) && fallback >= 0 ? fallback : DEFAULT_THROW_SENSITIVITY;
+  if (value === undefined) return safeFallback;
+  if (value === false) return 0;
+  if (value === true) return DEFAULT_THROW_SENSITIVITY;
+  if (Number.isNaN(value)) return safeFallback;
+  if (!Number.isFinite(value)) return value > 0 ? 0 : safeFallback;
+  return Math.max(0, value);
+};
+
+export interface EstimateReleaseVelocityOptions {
+  /** Override drag-to-throw sensitivity (positive number, or `false` / `0` to disable). */
+  sensitivity?: ThrowSensitivity;
+  /** Override minimum net pointer displacement in the release window (px). */
+  minDistance?: number;
+  /** Override pause duration before release that counts as a gentle set-down (ms). */
+  staleMs?: number;
+  /** Measured stillness between last move sample and pointerup (ms); overrides `now - last.t`. */
+  idleMs?: number;
+}
+
+/**
  * Estimate the release velocity from a pointer trail. Direction comes from the
  * window endpoints (jitter-proof); magnitude blends the endpoint average and
- * the window peak, with a gain while still accelerating, then the soft cap and
- * `physics.throwPower`. Returns null for a gentle set-down.
+ * trailing speed, with a modest gain while still accelerating, then the soft cap
+ * and `physics.throwPower`.
+ *
+ * Returns `null` for a gentle set-down: if drag-to-throw is disabled, `throwPower <= 0`,
+ * the pointer paused/staled before release, moved less than `minDistance`, braked sharply
+ * in the trailing window, or stayed below the sensitivity-adjusted dead zone.
  */
 export const estimateReleaseVelocity = (
   trail: DragSample[],
   now: number,
   physics: PhysicsParams = DEFAULT_PHYSICS,
+  options?: EstimateReleaseVelocityOptions,
 ): { vx: number; vy: number } | null => {
+  const sensitivity = normalizeThrowSensitivity(
+    options?.sensitivity ?? physics.throwSensitivity,
+    DEFAULT_THROW_SENSITIVITY,
+  );
+  if (sensitivity <= 0 || !(physics.throwPower > 0)) return null;
+
   if (trail.length === 0) return null;
-  const last = trail[trail.length - 1];
-  if (now - last.t > RELEASE_STALE_MS) return null;
+  const last = trail[trail.length - 1]!;
+  const staleMs = options?.staleMs ?? RELEASE_STALE_MS;
+  const idleMs =
+    options?.idleMs !== undefined && Number.isFinite(options.idleMs)
+      ? Math.max(0, options.idleMs)
+      : Math.max(0, now - last.t);
+  if (idleMs > staleMs) return null;
+
   const win = trail.filter((s) => now - s.t <= RELEASE_WINDOW_MS);
   if (win.length < 2) return null;
-  const t0 = win[0].t;
-  const x0 = win[0].x;
-  const y0 = win[0].y;
-  const t1 = win[win.length - 1].t;
-  const x1 = win[win.length - 1].x;
-  const y1 = win[win.length - 1].y;
+  const t0 = win[0]!.t;
+  const x0 = win[0]!.x;
+  const y0 = win[0]!.y;
+  const t1 = last.t;
+  const x1 = last.x;
+  const y1 = last.y;
   const spanMs = t1 - t0;
   if (spanMs < MIN_SPAN_MS) return null;
-  const baseVx = ((x1 - x0) / spanMs) * 1000;
-  const baseVy = ((y1 - y0) / spanMs) * 1000;
+
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const netDist = Math.hypot(dx, dy);
+  if (netDist < 1e-6) return null;
+
+  const baseMinDist = options?.minDistance ?? MIN_THROW_DRAG_DIST;
+  const minDist = baseMinDist / Math.sqrt(sensitivity);
+  if (netDist < minDist) return null;
+
+  const baseVx = (dx / spanMs) * 1000;
+  const baseVy = (dy / spanMs) * 1000;
   const baseSpeed = Math.hypot(baseVx, baseVy);
-  if (baseSpeed < 1e-6) return null;
+
+  // Trailing velocity right up to `now`: rejects pausing or braking right before release.
+  const recentWin = win.filter((s) => now - s.t <= RECENT_VELOCITY_WINDOW_MS);
+  const r0 = recentWin.length >= 2 ? recentWin[0]! : win[0]!;
+  const recentSpanMs = now - r0.t;
+  if (recentSpanMs < MIN_SPAN_MS) return null;
+  const recentDx = x1 - r0.x;
+  const recentDy = y1 - r0.y;
+  const recentSpeed = Math.hypot(recentDx, recentDy) / recentSpanMs * 1000;
+
+  // Trailing pause discount: normal pointerup latency (<= RELEASE_IDLE_GRACE_MS) has
+  // full responsiveness, while pausing before releasing smoothly suppresses accidental throws.
+  const clampedIdle = Math.max(0, idleMs);
+  const idleFactor =
+    clampedIdle <= RELEASE_IDLE_GRACE_MS
+      ? 1
+      : Math.max(0, 1 - (clampedIdle - RELEASE_IDLE_GRACE_MS) / Math.max(1, staleMs - RELEASE_IDLE_GRACE_MS));
+  if (idleFactor <= 0) return null;
 
   // Segment speeds (dense samples merged forward; dt floored at SEG_MIN_DT_MS).
   const segSpeeds: { speed: number; tEnd: number }[] = [];
@@ -488,20 +629,39 @@ export const estimateReleaseVelocity = (
       pt = s.t;
     }
   }
-  const peakSpeed = segSpeeds.length ? Math.max(...segSpeeds.map((v) => v.speed)) : baseSpeed;
 
-  // Late-acceleration gain: still-speeding-up flicks launch a bit harder.
+  // Reject clear deceleration/braking before release (both overall and trailing segment).
+  const trailingSegDecel =
+    segSpeeds.length >= 2 &&
+    segSpeeds[segSpeeds.length - 1]!.speed < segSpeeds[0]!.speed * 0.65;
+  const decelerating = recentSpeed < baseSpeed * RELEASE_DECEL_RATIO || trailingSegDecel;
+
+  const trailingRefSpeed = Math.max(baseSpeed, recentSpeed);
+  const peakSpeed = segSpeeds.length ? Math.max(...segSpeeds.map((v) => v.speed)) : trailingRefSpeed;
+  const safePeak = Math.min(peakSpeed, trailingRefSpeed * 1.25);
+  const peakWeight = PEAK_WEIGHT * 0.6;
+
+  const effectiveSpeed = decelerating
+    ? recentSpeed
+    : (1 - peakWeight) * baseSpeed + peakWeight * Math.max(trailingRefSpeed, safePeak);
+  const triggerSpeed = effectiveSpeed * idleFactor;
+
+  const deadZone = DEAD_ZONE_SPEED / sensitivity;
+  if (recentSpeed * idleFactor < deadZone || triggerSpeed < deadZone) return null;
+
+  // Late-acceleration gain: still-speeding-up flicks launch a bit harder (never when braking).
   let accel = 0;
-  if (segSpeeds.length >= 2) {
-    const lastSeg = segSpeeds[segSpeeds.length - 1];
-    const firstSeg = segSpeeds[0];
+  if (!decelerating && segSpeeds.length >= 2) {
+    const lastSeg = segSpeeds[segSpeeds.length - 1]!;
+    const firstSeg = segSpeeds[0]!;
     accel = (lastSeg.speed - firstSeg.speed) / Math.max((lastSeg.tEnd - firstSeg.tEnd) / 1000, MIN_SPAN_MS / 1000);
   }
-  const speedBeforeClamp =
-    ((1 - PEAK_WEIGHT) * baseSpeed + PEAK_WEIGHT * peakSpeed) *
-    (1 + Math.min(Math.max(accel, 0) / ACCEL_REF, 1) * ACCEL_GAIN_MAX);
+  const boost = decelerating ? 1 : 1 + Math.min(Math.max(accel, 0) / ACCEL_REF, 1) * ACCEL_GAIN_MAX;
+  const speedBeforeClamp = (decelerating ? recentSpeed : effectiveSpeed * boost) * idleFactor;
+  // Check dead zone before throwPower so higher throwPower does not make slow drags throw.
+  if (speedBeforeClamp < deadZone) return null;
   const speed = softClampSpeed(speedBeforeClamp) * physics.throwPower;
-  if (speed < DEAD_ZONE_SPEED) return null;
+  if (speed <= 0) return null;
   return { vx: (baseVx / baseSpeed) * speed, vy: (baseVy / baseSpeed) * speed };
 };
 
@@ -547,6 +707,8 @@ export const clampBoxToRegion = (o: {
   size: number;
   sideAllow?: number;
   topAllow?: number;
+  marginT?: number;
+  allowNegativeWinY?: boolean;
   allowCross?: boolean;
   pointer?: { x: number; y: number };
 }): { x: number; y: number } => {
@@ -586,36 +748,46 @@ export const clampBoxToRegion = (o: {
     areaIdx = areas.indexOf(area);
   }
   const panel = panels[areaIdx] ?? area;
-  const b = throwBoundsIn(area, size, sideAllow, topAllow);
+  const b = throwBoundsIn(area, size, sideAllow, topAllow, {
+    allowNegativeWinY: o.allowNegativeWinY,
+    marginT: o.marginT,
+    panel,
+  });
+
+  // Guard against oversized pets where maxX < minX or maxY < minY.
+  const minX = b.minX;
+  const maxX = Math.max(b.minX, b.maxX);
+  const minY = b.minY;
+  const maxY = Math.max(b.minY, b.maxY);
 
   // Horizontal edges
-  if (x < b.minX) {
+  if (x < minX) {
     const hasLeft = indexAtPoint(panels, panel.x - 1, cy) >= 0;
-    if (!allowCross || !hasLeft) x = b.minX;
-  } else if (x > b.maxX) {
+    if (!allowCross || !hasLeft) x = minX;
+  } else if (x > maxX) {
     const hasRight = indexAtPoint(panels, rectRight(panel), cy) >= 0;
-    if (!allowCross || !hasRight) x = b.maxX;
+    if (!allowCross || !hasRight) x = maxX;
   }
 
   const nextCx = x + size / 2;
 
   // Vertical edges
-  if (y < b.minY) {
+  if (y < minY) {
     const hasUpper = indexAtPoint(panels, nextCx, panel.y - 1) >= 0;
     const areaAtCenter = indexAtPoint(areas, nextCx, cy);
     const enteringUpper =
       allowCross &&
       hasUpper &&
       ((o.pointer && o.pointer.y < panel.y) || (areaAtCenter >= 0 && areaAtCenter < areaIdx));
-    if (!enteringUpper) y = b.minY;
-  } else if (y > b.maxY) {
+    if (!enteringUpper) y = minY;
+  } else if (y > maxY) {
     const hasLower = indexAtPoint(panels, nextCx, rectBottom(panel)) >= 0;
     const areaAtCenter = indexAtPoint(areas, nextCx, cy);
     const enteringLower =
       allowCross &&
       hasLower &&
       ((o.pointer && o.pointer.y >= rectBottom(panel)) || (areaAtCenter >= 0 && areaAtCenter > areaIdx));
-    if (!enteringLower) y = b.maxY;
+    if (!enteringLower) y = maxY;
   }
 
   return { x, y };

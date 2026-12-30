@@ -3,6 +3,7 @@ import {
   bodyPixelBox,
   clampBoxToRegion,
   collidePet,
+  dragSpringStep,
   estimateReleaseVelocity,
   isRestingOnContacts,
   nearestIndex,
@@ -67,6 +68,21 @@ describe('springStep', () => {
       prev = x;
     }
     expect(x).toBeGreaterThan(95);
+  });
+
+  test('dragSpringStep tracks rapidly without overshooting even on large frame hitches', () => {
+    let x = 0;
+    let v = 0;
+    const target = 200;
+    let maxX = -Infinity;
+    for (let i = 0; i < 15; i++) {
+      const next = dragSpringStep(x, v, target, 0.08); // 80ms hitch frames
+      x = next.x;
+      v = next.v;
+      maxX = Math.max(maxX, x);
+    }
+    expect(x).toBeGreaterThan(198);
+    expect(maxX).toBeLessThanOrEqual(target + 1);
   });
 });
 
@@ -168,6 +184,92 @@ describe('estimateReleaseVelocity', () => {
     const v1 = estimateReleaseVelocity(trail, 8 * 15, physics)!;
     const v2 = estimateReleaseVelocity(trail, 8 * 15, { ...physics, throwPower: 0.5 })!;
     expect(Math.hypot(v2.vx, v2.vy)).toBeLessThan(Math.hypot(v1.vx, v1.vy));
+  });
+
+  test('returns null when pointer paused briefly before release (with release sample appended)', () => {
+    // Fast drag (2500 px/s) from t=0..100, then held still 40ms before pointerup at t=140
+    const trail: DragSample[] = [
+      { t: 0, x: 0, y: 0 },
+      { t: 25, x: 62.5, y: 0 },
+      { t: 50, x: 125, y: 0 },
+      { t: 75, x: 187.5, y: 0 },
+      { t: 100, x: 250, y: 0 },
+      { t: 140, x: 250, y: 0 },
+    ];
+    expect(estimateReleaseVelocity(trail, 140, physics)).toBeNull();
+  });
+
+  test('returns null when user decelerated smoothly to place the pet', () => {
+    // Fast drag initially (2000 px/s), then brakes down to 300 px/s over last 60ms
+    const trail: DragSample[] = [
+      { t: 0, x: 0, y: 0 },
+      { t: 30, x: 60, y: 0 },
+      { t: 60, x: 120, y: 0 },
+      { t: 80, x: 140, y: 0 }, // 1000 px/s
+      { t: 100, x: 150, y: 0 }, // 500 px/s
+      { t: 120, x: 156, y: 0 }, // 300 px/s
+    ];
+    expect(estimateReleaseVelocity(trail, 120, physics)).toBeNull();
+  });
+
+  test('returns null for casual desktop drag below dead zone (600 px/s)', () => {
+    const trail: DragSample[] = [];
+    for (let i = 0; i <= 8; i++) trail.push({ t: i * 20, x: i * 12, y: 0 }); // 600 px/s
+    expect(estimateReleaseVelocity(trail, 160, physics)).toBeNull();
+  });
+
+  test('returns null for normal brisk human drag (1300 px/s) and smoothly decelerating drag', () => {
+    // Normal brisk drag: 130px over 100ms = 1300 px/s (below raised 1450 dead zone)
+    const brisk: DragSample[] = [
+      { t: 0, x: 0, y: 0 },
+      { t: 20, x: 26, y: 0 },
+      { t: 40, x: 52, y: 0 },
+      { t: 60, x: 78, y: 0 },
+      { t: 80, x: 104, y: 0 },
+      { t: 100, x: 130, y: 0 },
+    ];
+    expect(estimateReleaseVelocity(brisk, 100, physics)).toBeNull();
+
+    // Fast start (2200 px/s) then easing down to 800 px/s before release
+    const easingDown: DragSample[] = [
+      { t: 0, x: 0, y: 0 },
+      { t: 15, x: 33, y: 0 },
+      { t: 30, x: 66, y: 0 },
+      { t: 50, x: 90, y: 0 },
+      { t: 75, x: 110, y: 0 },
+      { t: 100, x: 126, y: 0 },
+    ];
+    expect(estimateReleaseVelocity(easingDown, 100, physics)).toBeNull();
+  });
+
+  test('honors explicit idleMs even when release sample was appended at now', () => {
+    // Fast 2200 px/s flick up to t=64, then paused 30ms before pointerup at t=94 (sample appended at t=94)
+    const trail: DragSample[] = [
+      { t: 0, x: 0, y: 0 },
+      { t: 16, x: 35, y: 0 },
+      { t: 32, x: 70, y: 0 },
+      { t: 48, x: 105, y: 0 },
+      { t: 64, x: 140, y: 0 },
+      { t: 94, x: 140, y: 0 },
+    ];
+    expect(estimateReleaseVelocity(trail, 94, physics, { idleMs: 30 })).toBeNull();
+  });
+
+  test('returns null for tiny release twitch even if speed is high', () => {
+    // Only 10px total displacement over 10ms = 1000 px/s, below MIN_THROW_DRAG_DIST
+    const trail: DragSample[] = [
+      { t: 0, x: 100, y: 100 },
+      { t: 5, x: 105, y: 100 },
+      { t: 10, x: 110, y: 100 },
+    ];
+    expect(estimateReleaseVelocity(trail, 10, physics)).toBeNull();
+  });
+
+  test('high throwPower does not cause slow drags to trigger a throw', () => {
+    // 600 px/s drag with throwPower=2.5 must still return null (dead zone checked before multiplier)
+    const trail: DragSample[] = [];
+    for (let i = 0; i <= 8; i++) trail.push({ t: i * 20, x: i * 12, y: 0 });
+    expect(estimateReleaseVelocity(trail, 160, { ...physics, throwPower: 2.5 })).toBeNull();
   });
 
   test('trimTrail drops old samples', () => {

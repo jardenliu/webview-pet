@@ -40,7 +40,7 @@ features:
     details: 外部状态档位 → 对应动画 + 气泡，例如「思考中 / 干活中 / 完成」。
   - icon: 🧩
     title: 右键菜单
-    details: 内置项 + 动作树 + 自定义菜单项（分组子菜单），menu-click 事件回传。
+    details: 默认留空、完全由调用方指定（支持初始配置与运行时增删改、分组子菜单），menu-click 事件回传。
   - icon: 🐾
     title: 多宠物
     details: 一宠一窗、跨宠动量守恒碰撞、托盘统一管理。

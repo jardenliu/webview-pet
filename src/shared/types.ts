@@ -66,7 +66,7 @@ export interface MovesPool {
 export type EventSlot = string | string[];
 
 export interface CategoryPool {
-  /** Category id shown in the context menu. */
+  /** Category identifier (used as a key for weighted random action pools). */
   id: string;
   /** Relative weight when the random chain picks an action. */
   weight: number;
@@ -119,6 +119,17 @@ export interface AnimationWeights {
 
 // ── Physics ──────────────────────────────────────────────────────────────────
 
+/**
+ * Sensitivity of drag-to-throw (releasing a dragged pet to throw it):
+ * - Positive number (default `1`): relative sensitivity multiplier.
+ *   Values `< 1` (e.g. `0.5`) require a faster flick to trigger a throw (less sensitive);
+ *   values `> 1` (e.g. `1.5`) make throwing easier to trigger (more sensitive).
+ * - `false` or `0`: disable drag-to-throw (dragging always sets the pet down gently;
+ *   programmatic `pet.throwAt()` still works).
+ * - `true`: equivalent to `1` (default sensitivity).
+ */
+export type ThrowSensitivity = boolean | number;
+
 export interface PhysicsParams {
   /** Downward acceleration in px/s². */
   gravity: number;
@@ -134,6 +145,11 @@ export interface PhysicsParams {
   petCollision: boolean;
   /** Keep throws/wanders inside the screen the pet was released on. */
   confineToScreen: boolean;
+  /**
+   * Optional drag-to-throw sensitivity multiplier (positive number, or `false` / `0`
+   * to disable drag-to-throw). Defaults to `1`.
+   */
+  throwSensitivity?: ThrowSensitivity;
 }
 
 // ── Placement ────────────────────────────────────────────────────────────────
@@ -190,14 +206,16 @@ export interface BubbleConfig {
   maxWidthRatio?: number;
 }
 
-/** A custom context-menu item. Clicks arrive via the `menu-click` event. */
+/** A caller-defined context-menu item. Clicks arrive via the `menu-click` event. */
 export interface MenuItemSpec {
-  /** Stable id used in the click event. */
+  /** Stable id reported in `menu-click` events (use `'-'` for a separator). */
   id: string;
-  /** Visible label. */
+  /** Visible label (ignored for `'-'` separators). */
   label: string;
-  /** Optional group name; items sharing a group are grouped in a submenu. */
+  /** Optional group name; items sharing a group collapse into a submenu when 2+ items exist. */
   group?: string;
+  /** Optional nested submenu items (supports arbitrary depth, e.g. 3-level menus). */
+  children?: MenuItemSpec[];
   /** Hide the item when false (can be changed later via `setMenuItems`). */
   enabled?: boolean;
 }
@@ -228,6 +246,11 @@ export interface PetConfig {
    * bounce off the edges of the monitor they were thrown from. Inherits app default (`true`).
    */
   throwAcrossScreens?: boolean;
+  /**
+   * Drag-to-throw sensitivity for this pet (positive number, or `false` / `0` to
+   * disable drag-to-throw). Inherits app default (`1`).
+   */
+  throwSensitivity?: ThrowSensitivity;
   /** Font settings for bubbles and menus. */
   font?: PetFontConfig;
   /** When true the pet never turns/wanders on its own. */
@@ -245,7 +268,7 @@ export interface PetConfig {
   sleepTexts?: SleepTexts;
   /** Bubble behaviour. */
   bubble?: BubbleConfig;
-  /** Initial custom context-menu items. */
+  /** Initial context-menu items (empty by default; caller supplies via this option or `setMenuItems`). */
   menu?: MenuItemSpec[];
   /**
    * Delay in ms before the interactive hit area releases the pointer after it
@@ -328,6 +351,15 @@ export interface ThrowPayload {
   acrossScreens?: boolean;
 }
 
+export interface SetSizeOptions {
+  /**
+   * How the pet window is anchored when resizing:
+   * - `'center'` (default): keep the pet's visual center stable, clamping into the visible work area if needed.
+   * - `'top-left'`: keep the pet box top-left stable, clamping into the visible work area if needed.
+   */
+  anchor?: 'center' | 'top-left';
+}
+
 export interface SleepPayload {
   sleeping: true;
   start: string;
@@ -342,11 +374,13 @@ export type HostCommand =
   | ({ t: 'move' } & MovePayload)
   | ({ t: 'throw' } & ThrowPayload)
   | { t: 'throw-across-screens'; enabled: boolean }
+  | { t: 'throw-sensitivity'; sensitivity: number }
   | ({ t: 'sleep' } & SleepPayload)
   | { t: 'wake' }
   | { t: 'freeze'; frozen: boolean }
   | { t: 'set-config'; config: RendererConfig }
   | { t: 'geometry'; geometry: DisplayGeometry; home: { x: number; y: number } }
+  | { t: 'resize'; config: RendererConfig; x: number; y: number }
   | { t: 'window-pos'; x: number; y: number }
   | { t: 'hit'; vx: number; vy: number }
   | { t: 'squash'; amount: number }
@@ -371,8 +405,24 @@ export interface MenuNode {
 
 // ── Renderer → host events ───────────────────────────────────────────────────
 
+/** Visible OS work area reported by the renderer (`window.screen.avail*`). */
+export interface ScreenWorkArea {
+  /** Window top-left X in the same coordinate space as `x`/`y` (physical px on Win/Linux). */
+  winX: number;
+  /** Window top-left Y in the same coordinate space as `x`/`y` (physical px on Win/Linux). */
+  winY: number;
+  /** Visible work-area left edge. */
+  x: number;
+  /** Visible work-area top edge. */
+  y: number;
+  /** Visible work-area width. */
+  width: number;
+  /** Visible work-area height. */
+  height: number;
+}
+
 export interface RendererEventMap {
-  ready: { petId: string };
+  ready: { petId: string; screenWorkArea?: ScreenWorkArea };
   /** Animation playback ended. */
   ended: { name: string; source: 'name' | 'url' };
   /** A move animation finished and the window reached its target. */
@@ -470,6 +520,8 @@ export interface RendererConfig {
     bottomPad: number;
     /** Transparent strip above the hit-box inside the video box (physical px). */
     topAllow?: number;
+    /** When false (Windows/Linux), keep native `winY = boxY - marginT` at or below the safe top edge. Default true (macOS). */
+    allowNegativeWinY?: boolean;
   };
   /** Home position: pet bounding-box top-left in physical screen px. */
   home: { x: number; y: number };
@@ -477,6 +529,8 @@ export interface RendererConfig {
   geometry: DisplayGeometry;
   /** Whether throwing this pet can cross monitor boundaries. Default true. */
   throwAcrossScreens?: boolean;
+  /** Drag-to-throw sensitivity multiplier (`0` = disabled, `> 0` = enabled). Default `1`. */
+  throwSensitivity?: number;
   /**
    * True on macOS when host & renderer operate in unified AppKit logical desktop
    * points so mixed-DPI multi-monitor setups (e.g. 2x Retina + 1x QHD) share a

@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { normalizeClickThroughMode } from '../shared/click-through.js';
 import { bodyPixelBox, collidePet, rectsOverlap } from '../shared/physics.js';
-import type { ClickThroughMode, PetConfig, PhysicsParams, Rect } from '../shared/types.js';
+import type { ClickThroughMode, MenuItemSpec, PetConfig, PhysicsParams, Rect, ScreenWorkArea, ThrowSensitivity } from '../shared/types.js';
 import { buildRendererConfig, computeWindowMetrics, resolveMonitorsForPlatform, type MonitorLike } from './geometry.js';
 import { configureMacOSApplication, initMacOSWindowBridge } from './macos-window.js';
 import { Pet } from './pet.js';
@@ -32,6 +32,13 @@ export interface PetAppOptions {
    * bounce off the edges of the monitor they were thrown from. Default `true`.
    */
   throwAcrossScreens?: boolean;
+  /**
+   * Default drag-to-throw sensitivity for all pets: positive number (default `1`),
+   * `false` / `0` to disable drag-to-throw. Overridable per pet.
+   */
+  throwSensitivity?: ThrowSensitivity;
+  /** Default context-menu items for all pets (empty by default, overridable per pet via `PetConfig.menu`). */
+  menu?: MenuItemSpec[];
   /** System-tray icon and menu. Omit for no tray. */
   tray?: TrayOptions;
   /** Re-assert skip-taskbar periodically (Windows explorer rebuild workaround). Default true. */
@@ -145,6 +152,8 @@ export class PetApp {
       platform: this.options.platform,
       clickThrough: this.options.clickThrough,
       throwAcrossScreens: this.options.throwAcrossScreens,
+      throwSensitivity: this.options.throwSensitivity,
+      menu: this.options.menu,
     });
     if (this.started) {
       this.attachPet(pet);
@@ -215,7 +224,8 @@ export class PetApp {
         hoverReleaseMs: pet.config.hoverReleaseMs ?? 400,
       },
       {
-        onReady: () => {
+        onReady: (workArea) => {
+          if (workArea) this.applyScreenWorkArea(pet, workArea);
           pet.handleRendererEvent('ready', {});
         },
         onEvent: (type, payload) => this.handlePetEvent(pet, type, payload),
@@ -232,6 +242,77 @@ export class PetApp {
     pet.window = win;
     this.pets.set(pet.id, pet);
     pet.flushPendingCommands();
+  }
+
+  /**
+   * On Windows/Linux, `getAvailableMonitors()` reports full monitor bounds without
+   * subtracting the taskbar. When the renderer reports `window.screen.avail*`,
+   * attach those work-area insets to the matching monitor so corner placement,
+   * physics bounds, and context menus stay inside the visible work area.
+   */
+  private applyScreenWorkArea(pet: Pet, workArea: ScreenWorkArea): void {
+    const x = Number(workArea.x);
+    const y = Number(workArea.y);
+    const width = Number(workArea.width);
+    const height = Number(workArea.height);
+    const winX = Number(workArea.winX);
+    const winY = Number(workArea.winY);
+    if (![x, y, width, height, winX, winY].every(Number.isFinite) || width <= 0 || height <= 0) return;
+
+    const monitors = this.getMonitors().map((m) => ({
+      ...m,
+      position: { ...m.position },
+      size: { ...m.size },
+      insets: m.insets ? { ...m.insets } : undefined,
+    }));
+    let idx = monitors.findIndex(
+      (m) =>
+        winX >= m.position.x - 2 &&
+        winX < m.position.x + m.size.width + 2 &&
+        winY >= m.position.y - 2 &&
+        winY < m.position.y + m.size.height + 2,
+    );
+    if (idx < 0) idx = this.primaryIndexCache;
+    const target = monitors[idx];
+    if (!target) return;
+
+    // Verify the reported work area overlaps this monitor before computing insets.
+    const overlapsX = x + width > target.position.x && x < target.position.x + target.size.width;
+    const overlapsY = y + height > target.position.y && y < target.position.y + target.size.height;
+    if (!overlapsX || !overlapsY) return;
+
+    const left = Math.max(0, Math.round(x - target.position.x));
+    const top = Math.max(0, Math.round(y - target.position.y));
+    const right = Math.max(0, Math.round(target.position.x + target.size.width - (x + width)));
+    const bottom = Math.max(0, Math.round(target.position.y + target.size.height - (y + height)));
+
+    const prev = target.insets;
+    if (prev && prev.left === left && prev.top === top && prev.right === right && prev.bottom === bottom) {
+      return;
+    }
+    if (left === 0 && top === 0 && right === 0 && bottom === 0 && !prev) return;
+
+    target.insets = { left, top, right, bottom };
+    this.monitorsCache = monitors;
+
+    const wasAtHome =
+      !pet.customPositioned &&
+      pet.config.position?.x === undefined &&
+      pet.config.position?.y === undefined;
+    const oldHome = { ...pet.home };
+    const oldBoxX = pet.window?.boxX;
+    const oldBoxY = pet.window?.boxY;
+    const stillAtOldHome =
+      oldBoxX !== undefined &&
+      oldBoxY !== undefined &&
+      Math.abs(oldBoxX - oldHome.x) <= 4 &&
+      Math.abs(oldBoxY - oldHome.y) <= 4;
+
+    pet.applyMonitors(monitors, this.primaryIndexCache);
+    if (wasAtHome && stillAtOldHome) {
+      pet.window?.moveBoxTo(pet.home.x, pet.home.y);
+      pet.goHome();
+    }
   }
 
   private handlePetEvent(pet: Pet, type: string, payload: Record<string, unknown>): void {

@@ -23,6 +23,7 @@ interface PetConfig {
   animationWeights?: AnimationWeights;
   physics?: Partial<PhysicsParams>;   // 覆盖全局物理
   throwAcrossScreens?: boolean;      // 扔宠物是否允许跨屏（默认继承 app，默认 true）
+  throwSensitivity?: boolean | number; // 拖拽抛掷灵敏度（正数，false/0 关闭；默认继承 app，默认 1）
   font?: PetFontConfig;
   fixed?: boolean;            // true = 永不自主转向 / 漫游
   clickSound?: boolean | string;
@@ -30,7 +31,7 @@ interface PetConfig {
   hitBox?: HitBox;
   sleepTexts?: SleepTexts;
   bubble?: BubbleConfig;
-  menu?: MenuItemSpec[];
+  menu?: MenuItemSpec[];    // 初始右键菜单项（默认留空）
   hoverReleaseMs?: number;    // 命中区释放延迟，默认 400
   clickThrough?: 'auto' | boolean; // 点击穿透：'auto'(默认) | true(整窗穿透) | false(不穿透)
   alwaysOnTop?: boolean;      // 窗口置顶，默认 true
@@ -86,7 +87,7 @@ interface MoveAction {
 
 ```ts
 interface CategoryPool {
-  id: string;                 // 右键菜单分类名
+  id: string;                 // 分类标识
   weight: number;             // 掷骰权重
   noMirror?: boolean;         // 朝右时跳过（动画含文字）
   actions: string[];
@@ -116,6 +117,7 @@ interface PhysicsParams {
   throwPower: number;         // 抛掷力度倍率
   petCollision: boolean;      // 多宠碰撞
   confineToScreen: boolean;   // 锁屏
+  throwSensitivity?: boolean | number; // 拖拽抛掷触发灵敏度（可选，默认 1；false/0 关闭）
 }
 ```
 
@@ -142,9 +144,10 @@ interface HitBox {            // 640×360 画布坐标
 
 ```ts
 interface MenuItemSpec {
-  id: string;
+  id: string;                  // 点击通过 menu-click 回传；'-' 为分隔线
   label: string;
-  group?: string;             // 同组收进子菜单
+  group?: string;              // 同组且 ≥ 2 项时收进子菜单
+  children?: MenuItemSpec[];   // 嵌套子菜单（支持三级及以上任意深度）
   enabled?: boolean;
 }
 
@@ -190,6 +193,10 @@ interface PlaybackReceipt {
   status: string;
   reason?: string;
 }
+
+interface SetSizeOptions {
+  anchor?: 'center' | 'top-left'; // 缩放锚点，默认 'center'
+}
 ```
 
 ## 事件映射
@@ -206,7 +213,6 @@ interface PetEventMap {
   'sleep-started': [];
   'sleep-ended': [];
   'sleep-request': [{ action: 'sleep' | 'wake' }];
-  'menu-action': [{ action: string; name?: string }];
   'menu-click': [{ menuId: string }];
   'context-menu': [{ x: number; y: number }];
   pose: [Pose];

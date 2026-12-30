@@ -92,6 +92,12 @@ body {
   top: var(--bubble-top, 78%);
 }
 
+#pet-bubble.is-compact-above {
+  bottom: var(--bubble-compact-bottom, 72%);
+  padding: 6px 10px;
+  border-radius: 10px;
+}
+
 #pet-bubble .bubble-img {
   display: block;
   max-width: 100%;

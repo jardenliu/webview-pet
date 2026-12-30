@@ -76,24 +76,57 @@ pet.releaseLock();    // 无条件释放当前锁
 
 ## 右键菜单
 
-```ts
-pet.setMenuItems([
-  { id: 'feed', label: '投喂小鱼干', group: '互动' },
-  { id: 'pet', label: '摸摸头', group: '互动' },
-  { id: 'about', label: '关于', enabled: true },
-]);
+右键菜单**默认留空**，完全由调用方按需指定——既可以在 `createPet({ menu })` 时初始化，也可以在运行时动态增删改：
 
-pet.addMenuItem({ id: 'later', label: '稍后再说' });
-pet.removeMenuItem('later');
+```ts
+const pet = app.createPet({
+  id: 'bean',
+  assetsDir,
+  animations: { idle: ['待机呼吸'], sleep: [{ start: ['睡'], loop: ['睡循环'], end: ['醒'] }] },
+  menu: [
+    { id: 'sleep', label: '睡觉' },
+    { id: 'home', label: '回到初始位置' },
+    { id: '-', label: '' }, // 分隔线
+    { id: 'feed', label: '投喂小鱼干', group: '互动' },
+    { id: 'pet', label: '摸摸头', group: '互动' },
+    {
+      id: 'actions',
+      label: '动作',
+      children: [
+        {
+          id: 'cat:small',
+          label: '小动作',
+          children: [
+            { id: 'sing', label: '哼歌摇摆' },
+            { id: 'stretch', label: '伸懒腰' },
+          ],
+        },
+      ],
+    },
+  ],
+});
+
+// 运行时动态增减 / 更新
+pet.addMenuItem({ id: 'stretch', label: '伸懒腰', group: '互动' });
+pet.removeMenuItem('stretch');
 
 pet.on('menu-click', ({ menuId }) => {
-  if (menuId === 'feed') pet.say('嗷呜，谢谢！');
+  if (menuId === 'sleep') {
+    if (pet.isSleeping()) pet.wake();
+    else pet.sleep();
+  } else if (menuId === 'home') {
+    pet.goHome();
+  } else if (menuId === 'feed') {
+    pet.say('嗷呜，谢谢！');
+  } else if (menuId === 'pet') {
+    pet.say('嘿嘿~');
+  }
 });
 ```
 
-- 同 `group` 的项自动收进子菜单；
-- 内置项（睡觉 / 唤醒等）与动作树（categories）自动出现在菜单里；
-- `menu-action` 事件携带内置动作的 `{ action, name }`。
+- 未配置任何菜单项时，右键不会弹出空菜单框（`context-menu` 事件仍会触发，方便自行监听或动态填充）；
+- 同 `group` 且数量 ≥ 2 的项自动收进子菜单，单项则平铺显示；
+- `id: '-'` 渲染为分隔线，`enabled: false` 可临时隐藏某项。
 
 ## 事件订阅
 
@@ -111,9 +144,8 @@ pet.off(event, listener);
 | `move-ended` | `{ x, y }` | moveTo / 漫游到达 |
 | `sleep-started` / `sleep-ended` | — | 睡着 / 醒来 |
 | `sleep-request` | `{ action: 'sleep' \| 'wake' }` | 睡眠请求被接受前 |
-| `menu-click` | `{ menuId }` | 自定义菜单点击 |
-| `menu-action` | `{ action, name? }` | 内置动作点击 |
-| `context-menu` | `{ x, y }` | 右键唤出菜单 |
+| `menu-click` | `{ menuId }` | 菜单项点击 |
+| `context-menu` | `{ x, y }` | 右键事件（无菜单项时仍触发，不弹空框） |
 | `pose` | `Pose` | 位姿持续上报 |
 | `playback` | `PlaybackReceipt` | 播放状态变化 |
 | `ended` | `{ name, source }` | 某动画自然播完 |

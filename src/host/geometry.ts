@@ -259,13 +259,15 @@ export const computeWindowMetrics = (o: {
   fontSize: number;
   hitBox?: HitBox;
   bubbleReserve?: number;
+  /** Override top window margin (physical px). Defaults to `Math.max(m, bubbleReserve)`. */
+  topMargin?: number;
 }): WindowMetrics => {
   const size = o.size;
   const canvasH = (size * 9) / 16;
   const bottomPad = (canvasH * (CANVAS_H - CANVAS_FOOT_Y)) / CANVAS_H;
   const m = size * WINDOW_MARGIN_RATIO;
   const bubbleReserve = o.bubbleReserve ?? o.fontSize * 7 + 24;
-  const marginT = Math.max(m, bubbleReserve);
+  const marginT = o.topMargin !== undefined ? Math.max(0, Math.round(o.topMargin)) : Math.max(m, bubbleReserve);
   const hb = o.hitBox ?? DEFAULT_HIT_BOX;
   const topAllow = bottomPad + (hb.y0 / CANVAS_H) * canvasH;
   return {
@@ -297,12 +299,14 @@ export const computeHome = (
   size: number,
   geometry: DisplayGeometry,
   primaryIndex = 0,
-  options?: { topAllow?: number },
+  options?: { topAllow?: number; allowNegativeWinY?: boolean; marginT?: number },
 ): { x: number; y: number } => {
   if (spec && Number.isFinite(spec.x) && Number.isFinite(spec.y)) {
     return { x: spec.x!, y: spec.y! };
   }
-  const area = geometry.areas[Math.min(primaryIndex, geometry.areas.length - 1)] ?? geometry.hull;
+  const idx = Math.min(primaryIndex, geometry.areas.length - 1);
+  const area = geometry.areas[idx] ?? geometry.hull;
+  const panel = geometry.panels[idx] ?? area;
   const corner: Corner = spec?.corner ?? 'bottom-right';
   return anchorPixel({
     corner,
@@ -313,6 +317,9 @@ export const computeHome = (
     H: geometry.hull.height,
     area,
     topAllow: options?.topAllow ?? 0,
+    allowNegativeWinY: options?.allowNegativeWinY,
+    marginT: options?.marginT,
+    panel,
   });
 };
 
@@ -326,8 +333,10 @@ export const buildRendererConfig = (o: {
   geometry: DisplayGeometry;
   home: { x: number; y: number };
   throwAcrossScreens?: boolean;
+  throwSensitivity?: number;
   logicalSpace?: boolean;
   motionScale?: number;
+  allowNegativeWinY?: boolean;
   font: { family: string; size: number; file: string | null };
   physics: RendererConfig['physics'];
   animations: RendererConfig['animations'];
@@ -370,10 +379,12 @@ export const buildRendererConfig = (o: {
     marginB: o.metrics.marginB,
     bottomPad: o.metrics.bottomPad,
     topAllow: o.metrics.topAllow,
+    allowNegativeWinY: o.allowNegativeWinY ?? true,
   },
   home: o.home,
   geometry: o.geometry,
   throwAcrossScreens: o.throwAcrossScreens,
+  throwSensitivity: o.throwSensitivity,
   logicalSpace: o.logicalSpace,
   motionScale: o.motionScale,
   hoverReleaseMs: o.hoverReleaseMs,

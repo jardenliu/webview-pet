@@ -19,11 +19,76 @@ const app = new PetApp({
   taskbarWatchdog: true,
 });
 
+// 右键菜单默认留空，由调用方在这里显式定义（支持多级 children 嵌套，如三级菜单）
+let throwSensitivity = 1;
+
+function createThrowSensitivityMenu(current) {
+  const label = (id, text) => (current === id ? `✓ ${text}` : text);
+  return {
+    id: 'throw-sensitivity',
+    label: '抛掷灵敏度',
+    children: [
+      { id: 'ts:0', label: label(0, '关闭拖拽抛掷') },
+      { id: 'ts:0.4', label: label(0.4, '低（0.4，较难触发）') },
+      { id: 'ts:1', label: label(1, '默认（1.0）') },
+      { id: 'ts:1.8', label: label(1.8, '高（1.8，更易触发）') },
+    ],
+  };
+}
+
+function createMenuItems(isSleeping, sensitivity = throwSensitivity) {
+  return [
+    { id: 'sleep', label: isSleeping ? '起来' : '睡觉' },
+    { id: 'home', label: '回到初始位置' },
+    { id: '-', label: '' },
+    {
+      id: 'interact',
+      label: '互动',
+      children: [
+        { id: 'feed', label: '投喂小鱼干' },
+        { id: 'pat', label: '摸摸头' },
+      ],
+    },
+    createThrowSensitivityMenu(sensitivity),
+    {
+      id: 'actions',
+      label: '动作',
+      children: [
+        {
+          id: 'cat:small',
+          label: '小动作',
+          children: [
+            { id: 'sing', label: '哼歌摇摆' },
+            { id: 'stretch', label: '伸懒腰' },
+          ],
+        },
+        {
+          id: 'cat:mood',
+          label: '心情',
+          children: [
+            { id: 'think', label: '思考冒泡' },
+            { id: 'sigh', label: '垂头叹气' },
+          ],
+        },
+        {
+          id: 'cat:move',
+          label: '移动',
+          children: [
+            { id: 'walk', label: '走路' },
+            { id: 'look', label: '东张西望' },
+          ],
+        },
+      ],
+    },
+  ];
+}
+
 const pet = app.createPet({
   id: 'bean',
   name: '小蓝豆',
   size: 420,
   assetsDir,
+  menu: createMenuItems(false),
   animations: {
     idle: ['待机呼吸'],
     turn: ['东张西望'],
@@ -64,22 +129,70 @@ pet.on('drag-end', ({ vx, vy }) => {
 });
 
 pet.on('throw-end', ({ reason }) => console.log('[event] throw-end', reason));
-pet.on('sleep-started', () => console.log('[event] sleep-started'));
-pet.on('sleep-ended', () => console.log('[event] sleep-ended'));
+pet.on('sleep-started', () => {
+  console.log('[event] sleep-started');
+  pet.addMenuItem({ id: 'sleep', label: '起来' });
+});
+pet.on('sleep-ended', () => {
+  console.log('[event] sleep-ended');
+  pet.addMenuItem({ id: 'sleep', label: '睡觉' });
+});
 pet.on('menu-click', ({ menuId }) => {
   console.log('[event] menu-click', menuId);
-  pet.say(`你点了「${menuId}」`, { duration: 2500 });
+  switch (menuId) {
+    case 'sleep': {
+      if (pet.isSleeping()) pet.wake();
+      else {
+        const res = pet.sleep();
+        if (!res.ok) console.log('[menu] cannot sleep:', res.reason);
+      }
+      break;
+    }
+    case 'home':
+      pet.goHome();
+      break;
+    case 'feed':
+      pet.say('嗷呜，谢谢小鱼干！', { duration: 2500 });
+      break;
+    case 'pat':
+      pet.say('嘿嘿，好舒服~', { duration: 2500 });
+      break;
+    case 'sing':
+      pet.play('哼歌摇摆');
+      break;
+    case 'stretch':
+      pet.play('伸懒腰');
+      break;
+    case 'think':
+      pet.play('思考冒泡');
+      break;
+    case 'sigh':
+      pet.play('垂头叹气');
+      break;
+    case 'look':
+      pet.play('东张西望');
+      break;
+    case 'walk': {
+      const pose = pet.getPose();
+      const nextX = pose.x > 0.5 ? 0.25 : 0.75;
+      pet.play('走路', { move: { x: nextX, y: pose.y, mode: 'instant' } });
+      break;
+    }
+    default:
+      if (menuId.startsWith('ts:')) {
+        throwSensitivity = Number(menuId.slice(3));
+        pet.setThrowSensitivity(throwSensitivity);
+        pet.addMenuItem(createThrowSensitivityMenu(throwSensitivity));
+        console.log('[menu] throwSensitivity ->', pet.getThrowSensitivity());
+      }
+      break;
+  }
 });
 pet.on('pose', (pose) => {
   // quiet: uncomment to watch movement telemetry
   // console.log('[event] pose', pose.x.toFixed(3), pose.y.toFixed(3), pose.facing);
 });
 void pet.on('pose', () => {});
-
-pet.setMenuItems([
-  { id: 'feed', label: '投喂小鱼干', group: '互动' },
-  { id: 'pet', label: '摸摸头', group: '互动' },
-]);
 
 await app.start();
 console.log('[demo] pet started — try dragging / right-clicking / clicking it');

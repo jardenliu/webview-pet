@@ -14,12 +14,22 @@ import {
   CLICK_SOUND_MS,
   CLICK_SOUND_VOLUME,
   CROSSFADE_MS,
+  DEAD_ZONE_SPEED,
   DEFAULT_HIT_BOX,
+  DEFAULT_THROW_SENSITIVITY,
   DRAG_THRESHOLD,
   FLIGHT_REPORT_MS,
   MAX_STEP_DT,
+  MAX_THROW_SPEED,
+  MIN_SPAN_MS,
+  MIN_THROW_DRAG_DIST,
+  RELEASE_IDLE_MS,
+  RELEASE_STALE_MS,
+  RELEASE_WINDOW_MS,
   SLEEP_REFUSE_MS,
   SLINGSHOT_DOUBLE_MS,
+  SLINGSHOT_MAX_CLICK_MS,
+  SLINGSHOT_MIN_PULL_RATIO,
   SQ_DURATION_MS,
   SQ_HARD_SPEED,
   SQ_MAX_SQUASH,
@@ -32,8 +42,10 @@ import {
   clampPointToRegion,
   bodyPixelBox,
   collidePet,
+  dragSpringStep,
   estimateReleaseVelocity,
   landingSquash,
+  normalizeThrowSensitivity,
   pullAngle,
   rectsOverlap,
   resolveRect,
@@ -55,7 +67,11 @@ import {
 } from '../shared/physics.js';
 import {
   anchorPixel,
+  computeVisibleWindowBounds,
   planMove,
+  resolveMenuPosition,
+  resolveSubmenuPosition,
+  type LocalBounds,
   type MovePlan,
 } from '../shared/motion.js';
 import {
@@ -80,6 +96,7 @@ import type {
   MenuNode,
   MovePayload,
   RendererConfig,
+  ScreenWorkArea,
   SleepPayload,
 } from '../shared/types.js';
 
@@ -120,17 +137,18 @@ export class PetSprite {
   private lastClickSoundAt = 0;
 
   // ── Layout (physical px) ───────────────────────────────────────────────────
-  readonly size: number;
-  readonly height: number;
-  readonly halfW: number;
-  readonly halfH: number;
-  readonly bottomPad: number;
-  readonly winH: number;
-  readonly margin: { t: number; r: number; b: number; l: number };
-  readonly hitRect: { x: number; y: number; w: number; h: number };
-  readonly sideAllow: number;
-  readonly topAllow: number;
+  size = 0;
+  height = 0;
+  halfW = 0;
+  halfH = 0;
+  bottomPad = 0;
+  winH = 0;
+  margin: { t: number; r: number; b: number; l: number } = { t: 0, r: 0, b: 0, l: 0 };
+  hitRect: { x: number; y: number; w: number; h: number } = { x: 0, y: 0, w: 0, h: 0 };
+  sideAllow = 0;
+  topAllow = 0;
   throwAcrossScreens: boolean;
+  throwSensitivity: number;
   logicalSpace: boolean;
   motionScale: number;
 
@@ -195,6 +213,7 @@ export class PetSprite {
   private dragState: {
     active: boolean;
     dragging: boolean;
+    hadMenuOpen?: boolean;
     sx: number;
     sy: number;
     petX: number;
@@ -209,6 +228,8 @@ export class PetSprite {
   } = { active: false, dragging: false, sx: 0, sy: 0, petX: 0, petY: 0, pressT: 0, moveT: 0, moveX: 0, moveY: 0 };
   private dragTrail: DragSample[] = [];
   private lastPointer: { x: number; y: number } | null = null;
+  private pendingWindowPos: { x: number; y: number } | null = null;
+  private lastMoveSentAt = -Infinity;
   private lastPressAt = -Infinity;
   private justDragged = false;
   private menuOpen = false;
@@ -230,18 +251,12 @@ export class PetSprite {
       l: config.window.marginL,
     };
     this.geometry = config.geometry;
-
-    const hb = config.hitBox ?? DEFAULT_HIT_BOX;
-    // Hit rect in window-relative physical px (includes the stage bottomPad shift).
-    this.hitRect = {
-      x: (hb.x0 / CANVAS_W) * this.size,
-      y: this.bottomPad + (hb.y0 / CANVAS_H) * this.height,
-      w: ((hb.x1 - hb.x0) / CANVAS_W) * this.size,
-      h: ((hb.y1 - hb.y0) / CANVAS_H) * this.height,
-    };
-    this.sideAllow = (hb.x0 / CANVAS_W) * this.size;
-    this.topAllow = config.window.topAllow ?? (this.bottomPad + (hb.y0 / CANVAS_H) * this.height);
+    this.recomputeLayoutMetrics();
     this.throwAcrossScreens = config.throwAcrossScreens ?? !config.physics.confineToScreen;
+    this.throwSensitivity = normalizeThrowSensitivity(
+      config.throwSensitivity ?? config.physics.throwSensitivity,
+      DEFAULT_THROW_SENSITIVITY,
+    );
     this.logicalSpace = config.logicalSpace === true;
     this.motionScale = config.motionScale && config.motionScale > 0 ? config.motionScale : 1;
 
@@ -264,6 +279,32 @@ export class PetSprite {
   }
 
   // ── Layout ─────────────────────────────────────────────────────────────────
+
+  private recomputeLayoutMetrics(): void {
+    const config = this.config;
+    this.size = config.size;
+    this.height = (this.size * 9) / 16;
+    this.halfW = this.size / 2;
+    this.halfH = this.height / 2;
+    this.bottomPad = config.window.bottomPad;
+    this.winH = this.height + this.bottomPad;
+    this.margin = {
+      t: config.window.marginT,
+      r: config.window.marginR,
+      b: config.window.marginB,
+      l: config.window.marginL,
+    };
+    const hb = config.hitBox ?? DEFAULT_HIT_BOX;
+    // Hit rect in window-relative physical px (includes the stage bottomPad shift).
+    this.hitRect = {
+      x: (hb.x0 / CANVAS_W) * this.size,
+      y: this.bottomPad + (hb.y0 / CANVAS_H) * this.height,
+      w: ((hb.x1 - hb.x0) / CANVAS_W) * this.size,
+      h: ((hb.y1 - hb.y0) / CANVAS_H) * this.height,
+    };
+    this.sideAllow = (hb.x0 / CANVAS_W) * this.size;
+    this.topAllow = config.window.topAllow ?? (this.bottomPad + (hb.y0 / CANVAS_H) * this.height);
+  }
 
   /** Percentage layout: physical metrics become fractions of the viewport. */
   private applyLayout(): void {
@@ -292,11 +333,15 @@ export class PetSprite {
     rootStyle.setProperty('--pet-font-size', `${((this.config.font.size / winW) * 100).toFixed(3)}vw`);
     rootStyle.setProperty('--bubble-max-w', `${((this.config.bubble.maxWidthRatio * this.size) / winW * 100).toFixed(3)}vw`);
     // Anchor the bubble just above the stage (which sits marginT+bottomPad down),
-    // and reserve room below the pet when flipped down near the top edge.
+    // reserve room below the pet when flipped down near the top edge, and provide
+    // a compact-above anchor in the transparent upper band above the pet's blue head
+    // when marginT is compact (e.g. Windows) and there is no room below.
     const bubbleBottom = winH - this.margin.t - this.bottomPad + 8;
     rootStyle.setProperty('--bubble-bottom', `${((bubbleBottom / winH) * 100).toFixed(3)}%`);
     const bubbleTop = this.margin.t + this.height + this.bottomPad + 8;
     rootStyle.setProperty('--bubble-top', pct(bubbleTop, winH));
+    const headTopY = this.margin.t + this.bottomPad + this.topAllow;
+    rootStyle.setProperty('--bubble-compact-bottom', pct(Math.max(0, winH - headTopY + 4), winH));
     void dpr;
   }
 
@@ -304,7 +349,7 @@ export class PetSprite {
     this.hitEl.addEventListener('pointerdown', (e) => this.onPointerDown(e));
     window.addEventListener('pointermove', (e) => this.onPointerMove(e));
     window.addEventListener('pointerup', (e) => this.onPointerUp(e));
-    window.addEventListener('pointercancel', (e) => this.onPointerUp(e));
+    window.addEventListener('pointercancel', (e) => this.onPointerUp(e, true));
     window.addEventListener('mousemove', (e) => this.onMouseMove(e));
     this.hitEl.addEventListener('click', (e) => this.onClick(e));
     window.addEventListener('contextmenu', (e) => this.onContextMenu(e));
@@ -426,12 +471,20 @@ export class PetSprite {
   /** All movement funnels through here: updates `pos` and moves the window. */
   sendBounds(px: number, py: number): void {
     this.pos = { x: Math.round(px), y: Math.round(py) };
+    this.lastMoveSentAt = performance.now();
     this.updateBubblePlacement(this.pos.x, this.pos.y);
     this.emit('move-window', {
       x: Math.round(px - this.margin.l),
       y: Math.round(py - this.margin.t),
     });
     this.markPoseDirty();
+  }
+
+  private allowNegativeWinY(): boolean {
+    if (this.config.window.allowNegativeWinY !== undefined) {
+      return this.config.window.allowNegativeWinY;
+    }
+    return !this.logicalSpace && this.config.platform !== 'darwin';
   }
 
   private updateBubblePlacement(px: number, py: number): void {
@@ -442,8 +495,16 @@ export class PetSprite {
     const area = resolveRect(areas, cx, cy);
     const idx = area ? areas.indexOf(area) : -1;
     const panel = idx >= 0 ? (panels[idx] ?? area!) : this.geometry.hull;
+    const areaBottom = area ? area.y + area.height : panel.y + panel.height;
+    const winBottom = py - this.margin.t + this.winH;
+    const minAboveRoom = Math.max(72, (this.config.font.size || 15) * 4.5 + 16);
+    const needCompact = this.margin.t < minAboveRoom;
     const wouldClipTop = py + this.bottomPad - this.margin.t < panel.y;
-    this.bubbleEl.classList.toggle('is-below', wouldClipTop);
+    const wouldClipBottom = winBottom + 110 > areaBottom;
+    const placeBelow = !wouldClipBottom && (wouldClipTop || needCompact);
+    const placeCompactAbove = !placeBelow && needCompact;
+    this.bubbleEl.classList.toggle('is-below', placeBelow);
+    this.bubbleEl.classList.toggle('is-compact-above', placeCompactAbove);
   }
 
   /** Initial placement: corner anchor or custom position. */
@@ -480,6 +541,46 @@ export class PetSprite {
     return 0;
   }
 
+  /**
+   * Resolve the real pet box top-left from the live native window origin (`window.screenX/Y`)
+   * so dragging starts from where the window actually sits instead of a stale cached `this.pos`.
+   */
+  private actualBoxPos(): { x: number; y: number } | null {
+    if (typeof window === 'undefined') return null;
+    // Do not revert a programmatic move (e.g. `goHome` / instant `moveTo`) whose native
+    // `SetWindowPos` is still in flight.
+    if (performance.now() - this.lastMoveSentAt < 120) return null;
+    const sx = Number(window.screenX);
+    const sy = Number(window.screenY);
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) return null;
+    if (this.logicalSpace) {
+      return { x: Math.round(sx + this.margin.l), y: Math.round(sy + this.margin.t) };
+    }
+    const dpr = this.dpr();
+    const expectedWinX = this.pos ? this.pos.x - this.margin.l : NaN;
+    const expectedWinY = this.pos ? this.pos.y - this.margin.t : NaN;
+    if (Number.isFinite(expectedWinX) && Number.isFinite(expectedWinY)) {
+      if (Math.abs(sx - expectedWinX) <= 4 && Math.abs(sy - expectedWinY) <= 4) {
+        return { x: Math.round(sx + this.margin.l), y: Math.round(sy + this.margin.t) };
+      }
+      if (dpr !== 1 && Math.abs(sx * dpr - expectedWinX) <= 4 && Math.abs(sy * dpr - expectedWinY) <= 4) {
+        return { x: Math.round(sx * dpr + this.margin.l), y: Math.round(sy * dpr + this.margin.t) };
+      }
+    }
+    const innerW = Number(window.innerWidth);
+    const cfgWinW = this.config.window.width;
+    if (!(innerW > 0) || !(cfgWinW > 0)) return null;
+    let scale = 0;
+    if (Math.abs(innerW - cfgWinW) <= 4) {
+      scale = 1;
+    } else if (dpr !== 1 && Math.abs(innerW * dpr - cfgWinW) <= 4) {
+      scale = dpr;
+    } else {
+      return null;
+    }
+    return { x: Math.round(sx * scale + this.margin.l), y: Math.round(sy * scale + this.margin.t) };
+  }
+
   // ── Throw space ────────────────────────────────────────────────────────────
 
   private throwSpaceOf(): ThrowSpace {
@@ -490,6 +591,8 @@ export class PetSprite {
         size: this.size,
         sideAllow: this.sideAllow,
         topAllow: this.topAllow,
+        marginT: this.margin.t,
+        allowNegativeWinY: this.allowNegativeWinY(),
       });
     }
     return this.space;
@@ -516,6 +619,8 @@ export class PetSprite {
       size: this.size,
       sideAllow: this.sideAllow,
       topAllow: this.topAllow,
+      marginT: this.margin.t,
+      allowNegativeWinY: this.allowNegativeWinY(),
       allowCross: false,
     });
     const boxChanged = clamped.x !== this.pos.x || clamped.y !== this.pos.y;
@@ -752,7 +857,7 @@ export class PetSprite {
       next = pick(animations.idle, this.anim);
     } else if (k === 'turn') {
       next = pick(animations.turn ?? [], this.anim);
-    } else if (k === 'move') {
+    } else if (k === 'move' && !this.menuOpen && !this.dragState.active && !this.throwState) {
       const moved = this.tryMove();
       if (moved === false) {
         next = pickCategoryAction(animations.categories ?? [], animations.idle, this._facing, this.anim).name;
@@ -804,6 +909,10 @@ export class PetSprite {
     if (this.dragState.active) return;
     if (this.frozen) return;
     const { animations } = this.config;
+    if (this.menuOpen) {
+      if (animations.idle.length) this.playOnce(pick(animations.idle, this.anim));
+      return;
+    }
     if (isEventAnim(animations.events, this.anim)) {
       // Status animations rotate within their slot while the status persists.
       const pool = animations.events?.status ?? [];
@@ -971,6 +1080,7 @@ export class PetSprite {
       }
     }
     if (facing) this.facing = facing;
+    if (this.pos) this.updateBubblePlacement(this.pos.x, this.pos.y);
     this.renderBubble();
     this.scheduleBubbleExpire();
   }
@@ -1191,6 +1301,8 @@ export class PetSprite {
         size: this.size,
         sideAllow: this.sideAllow,
         topAllow: this.topAllow,
+        marginT: this.margin.t,
+        allowNegativeWinY: this.allowNegativeWinY(),
         allowCross: true,
         pointer: this.lastPointer ?? undefined,
       });
@@ -1200,26 +1312,29 @@ export class PetSprite {
       const vel = this.dragVel;
       let x = this.pos.x;
       let y = this.pos.y;
-      vel.vx = springStep(vel.vx, x, clampedTarget.x, dt, this.config.physics.throwPower);
-      vel.vy = springStep(vel.vy, y, clampedTarget.y, dt, this.config.physics.throwPower);
-      x += vel.vx * dt;
-      y += vel.vy * dt;
-      // Prevent spring overshoot past clamped boundaries so host & renderer stay in sync.
-      if (x <= clampedTarget.x && target.x < clampedTarget.x) {
+      if (
+        Math.abs(clampedTarget.x - x) <= 1.5 &&
+        Math.abs(clampedTarget.y - y) <= 1.5 &&
+        Math.abs(vel.vx) < 15 &&
+        Math.abs(vel.vy) < 15
+      ) {
         x = clampedTarget.x;
-        if (vel.vx < 0) vel.vx = 0;
-      } else if (x >= clampedTarget.x && target.x > clampedTarget.x) {
-        x = clampedTarget.x;
-        if (vel.vx > 0) vel.vx = 0;
-      }
-      if (y <= clampedTarget.y && target.y < clampedTarget.y) {
         y = clampedTarget.y;
-        if (vel.vy < 0) vel.vy = 0;
-      } else if (y >= clampedTarget.y && target.y > clampedTarget.y) {
-        y = clampedTarget.y;
-        if (vel.vy > 0) vel.vy = 0;
+        vel.vx = 0;
+        vel.vy = 0;
+      } else {
+        const nextX = dragSpringStep(x, vel.vx, clampedTarget.x, dt);
+        const nextY = dragSpringStep(y, vel.vy, clampedTarget.y, dt);
+        x = nextX.x;
+        vel.vx = nextX.v;
+        y = nextY.x;
+        vel.vy = nextY.v;
       }
-      this.sendBounds(x, y);
+      const rx = Math.round(x);
+      const ry = Math.round(y);
+      if (rx !== this.pos.x || ry !== this.pos.y) {
+        this.sendBounds(rx, ry);
+      }
       this.dragFollowRef = requestAnimationFrame(step);
     };
     this.dragFollowRef = requestAnimationFrame(step);
@@ -1407,6 +1522,8 @@ export class PetSprite {
       size: this.size,
       sideAllow: this.sideAllow,
       topAllow: this.topAllow,
+      marginT: this.margin.t,
+      allowNegativeWinY: this.allowNegativeWinY(),
       allowCross: false,
     });
     const px = clamped.x;
@@ -1449,8 +1566,9 @@ export class PetSprite {
       last = now;
       let x = this.pos!.x;
       let y = this.pos!.y;
-      vel.vx = springStep(vel.vx, x, px, dt, this.config.physics.throwPower);
-      vel.vy = springStep(vel.vy, y, py, dt, this.config.physics.throwPower);
+      const springPower = this.config.physics.throwPower > 0 ? this.config.physics.throwPower : 1;
+      vel.vx = springStep(vel.vx, x, px, dt, springPower);
+      vel.vy = springStep(vel.vy, y, py, dt, springPower);
       x += vel.vx * dt;
       y += vel.vy * dt;
       this.sendBounds(x, y);
@@ -1494,6 +1612,33 @@ export class PetSprite {
     return this.logicalSpace ? 1 : this.dpr();
   }
 
+  /**
+   * Resolve reliable screen coordinates for a pointer event. On Windows WebView2 while
+   * the pet window is moving during drag, `e.screenX/Y` can momentarily jitter relative
+   * to `window.screenX/Y + e.clientX/Y`; when both agree within 20px, prefer the
+   * internally consistent `window.screen + client` value.
+   */
+  private reliableScreenCoord(e: PointerEvent): { x: number; y: number } | null {
+    const sx = Number(e.screenX);
+    const sy = Number(e.screenY);
+    const validScreen = Number.isFinite(sx) && Number.isFinite(sy) && !(sx === 0 && sy === 0);
+    if (typeof window !== 'undefined' && !this.logicalSpace) {
+      const wx = Number(window.screenX);
+      const wy = Number(window.screenY);
+      const cx = Number(e.clientX);
+      const cy = Number(e.clientY);
+      if (Number.isFinite(wx) && Number.isFinite(wy) && Number.isFinite(cx) && Number.isFinite(cy)) {
+        const derivedX = wx + cx;
+        const derivedY = wy + cy;
+        if (!validScreen) return { x: derivedX, y: derivedY };
+        if (Math.hypot(derivedX - sx, derivedY - sy) <= 20) {
+          return { x: derivedX, y: derivedY };
+        }
+      }
+    }
+    return validScreen ? { x: sx, y: sy } : null;
+  }
+
   onPointerDown(e: PointerEvent): void {
     if (e.button !== 0) return;
     // Grabbing a frozen pet = user takeover; the host releases the lock.
@@ -1506,30 +1651,46 @@ export class PetSprite {
     this.stopMove();
     this.dragTrail = [];
     const pressNow = performance.now();
-    const sling = pressNow - this.lastPressAt < SLINGSHOT_DOUBLE_MS;
-    this.lastPressAt = sling ? -Infinity : pressNow;
+    const hadMenuOpen = this.menuOpen;
+    const sling =
+      this.throwSensitivity > 0 &&
+      this.config.physics.throwPower > 0 &&
+      !this.sleeping &&
+      !hadMenuOpen &&
+      pressNow - this.lastPressAt < SLINGSHOT_DOUBLE_MS;
+    this.lastPressAt = -Infinity;
     this.hitEl.classList.add('dragging');
-    this.closeMenu();
     try {
       this.hitEl.setPointerCapture(e.pointerId);
     } catch {
       /* ignore */
     }
+    // Reconcile starting box position with the actual live native window position
+    // so a stale cached `this.pos` never causes a jump when grabbing the pet.
+    const startPos = this.actualBoxPos() ?? this.pos ?? { x: 0, y: 0 };
+    if (!this.pos || this.pos.x !== startPos.x || this.pos.y !== startPos.y) {
+      this.pos = { x: startPos.x, y: startPos.y };
+      this.updateBubblePlacement(startPos.x, startPos.y);
+    }
+    const pressCoord = this.reliableScreenCoord(e) ?? { x: e.screenX, y: e.screenY };
     this.dragState = {
       active: true,
       dragging: false,
-      sx: e.screenX,
-      sy: e.screenY,
-      petX: this.pos?.x ?? 0,
-      petY: this.pos?.y ?? 0,
-      pressT: performance.now(),
-      moveT: performance.now(),
-      moveX: e.screenX,
-      moveY: e.screenY,
+      hadMenuOpen,
+      sx: pressCoord.x,
+      sy: pressCoord.y,
+      petX: startPos.x,
+      petY: startPos.y,
+      pressT: pressNow,
+      moveT: pressNow,
+      moveX: pressCoord.x,
+      moveY: pressCoord.y,
       sling,
-      anchorX: (this.pos?.x ?? 0) + this.halfW,
-      anchorY: (this.pos?.y ?? 0) + this.halfH,
+      anchorX: startPos.x + this.halfW,
+      anchorY: startPos.y + this.halfH,
     };
+    // Set drag active BEFORE closing any open menu so `set-busy` stays true without flickering false.
+    if (hadMenuOpen) this.closeMenu();
     this.syncInputBusy();
   }
 
@@ -1542,14 +1703,24 @@ export class PetSprite {
       return;
     }
     const k = this.coordScale();
-    const dx = (e.screenX - d.sx) * k;
-    const dy = (e.screenY - d.sy) * k;
+    const moveCoord = this.reliableScreenCoord(e) ?? { x: e.screenX, y: e.screenY };
+    const dx = (moveCoord.x - d.sx) * k;
+    const dy = (moveCoord.y - d.sy) * k;
+    const now = performance.now();
     if (!d.dragging) {
       if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
       d.dragging = true;
-      d.moveT = performance.now();
-      d.moveX = e.screenX;
-      d.moveY = e.screenY;
+      this.pendingWindowPos = null;
+      if (now - d.pressT > 0 && now - d.pressT <= RELEASE_WINDOW_MS) {
+        this.dragTrail.push({ t: d.pressT, x: d.sx, y: d.sy });
+        d.moveT = d.pressT;
+        d.moveX = d.sx;
+        d.moveY = d.sy;
+      } else {
+        d.moveT = now;
+        d.moveX = moveCoord.x;
+        d.moveY = moveCoord.y;
+      }
       this.stage.classList.add('is-held');
       this.applyStageTransform();
       if (Math.abs(dx) > Math.abs(dy) * 0.5) {
@@ -1561,26 +1732,65 @@ export class PetSprite {
       this.emit('drag-start', { x: this.pos?.x ?? 0, y: this.pos?.y ?? 0 });
       this.syncInputBusy();
     }
-    const now = performance.now();
-    this.lastPointer = { x: e.screenX * k, y: e.screenY * k };
-    this.dragTrail.push({ t: now, x: e.screenX * k, y: e.screenY * k });
+    this.lastPointer = { x: moveCoord.x * k, y: moveCoord.y * k };
+    // Record pointer trail in logical/CSS screen px (not multiplied by dpr) so throw
+    // sensitivity stays consistent across Windows HiDPI (150%/200%) and macOS Retina.
+    this.dragTrail.push({ t: now, x: moveCoord.x, y: moveCoord.y });
     this.dragTrail = trimTrail(this.dragTrail, now);
     this.dragTarget = { x: d.petX + dx, y: d.petY + dy };
     this.startDragFollow();
   }
 
-  onPointerUp(e: PointerEvent): void {
+  onPointerUp(e: PointerEvent, cancelled = false): void {
     const d = this.dragState;
     const wasDragging = d.dragging;
+    const hadMenuOpen = Boolean(d.hadMenuOpen);
+    const now = performance.now();
     d.active = false;
     d.dragging = false;
+    d.hadMenuOpen = false;
     this.lastPointer = null;
+    try {
+      this.hitEl.releasePointerCapture?.(e.pointerId);
+    } catch {
+      /* ignore */
+    }
     this.hitEl.classList.remove('dragging');
     this.stopDragFollow();
     this.stage.classList.remove('is-held');
     this.applyStageTransform();
     this.syncInputBusy();
-    if (wasDragging && this.pos) {
+    if (!wasDragging) {
+      if (this.pendingWindowPos) {
+        const p = this.pendingWindowPos;
+        this.pendingWindowPos = null;
+        this.pos = { x: p.x, y: p.y };
+        this.updateBubblePlacement(p.x, p.y);
+        this.markPoseDirty();
+      }
+      if (hadMenuOpen) {
+        // This click only dismissed an open context menu: do not arm slingshot or fire click animation.
+        this.justDragged = true;
+        setTimeout(() => {
+          this.justDragged = false;
+        }, 120);
+        this.lastPressAt = -Infinity;
+        this.dragTrail = [];
+        return;
+      }
+      // Only a clean, short click on an awake pet arms slingshot double-press.
+      const pressDuration = now - d.pressT;
+      if (!cancelled && !this.sleeping && pressDuration <= SLINGSHOT_MAX_CLICK_MS) {
+        this.lastPressAt = now;
+      } else {
+        this.lastPressAt = -Infinity;
+      }
+      this.dragTrail = [];
+      return;
+    }
+    this.pendingWindowPos = null;
+    this.lastPressAt = -Infinity;
+    if (this.pos) {
       this.justDragged = true;
       setTimeout(() => {
         this.justDragged = false;
@@ -1588,51 +1798,147 @@ export class PetSprite {
       if (!this.sleeping && !this.resumeStatusAnim()) {
         if (this.config.animations.idle.length) this.playOnce(pick(this.config.animations.idle, this.anim));
       }
-      const px = this.pos.x;
-      const py = this.pos.y;
-      if (d.sling) {
-        // Slingshot: power = pull distance, direction opposite the pull.
-        const pullX = px + this.halfW - d.anchorX!;
-        const pullY = py + this.halfH - d.anchorY!;
+
+      const k = this.coordScale();
+      const releaseCoord = !cancelled ? this.reliableScreenCoord(e) : null;
+      const hasReleaseCoord = releaseCoord !== null && !(releaseCoord.x === 0 && releaseCoord.y === 0 && (d.sx !== 0 || d.sy !== 0));
+      const cssRx = hasReleaseCoord ? releaseCoord.x : null;
+      const cssRy = hasReleaseCoord ? releaseCoord.y : null;
+      const rx = cssRx !== null ? cssRx * k : null;
+      const ry = cssRy !== null ? cssRy * k : null;
+
+      // Compute exact clamped drop position where the cursor actually released.
+      const rawDrop = hasReleaseCoord
+        ? { x: d.petX + (releaseCoord.x - d.sx) * k, y: d.petY + (releaseCoord.y - d.sy) * k }
+        : this.dragTarget ?? { x: this.pos.x, y: this.pos.y };
+      const dropClamped = clampBoxToRegion({
+        areas: this.geometry.areas,
+        panels: this.geometry.panels,
+        x: rawDrop.x,
+        y: rawDrop.y,
+        size: this.size,
+        sideAllow: this.sideAllow,
+        topAllow: this.topAllow,
+        marginT: this.margin.t,
+        allowNegativeWinY: this.allowNegativeWinY(),
+        allowCross: true,
+        pointer: rx !== null && ry !== null ? { x: rx, y: ry } : undefined,
+      });
+      const dropX = Math.round(dropClamped.x);
+      const dropY = Math.round(dropClamped.y);
+      const cssPetSize = k > 0 ? this.size / k : this.size;
+      const sensitivity = this.throwSensitivity;
+
+      if (!cancelled && d.sling && sensitivity > 0 && this.config.physics.throwPower > 0) {
+        // Slingshot (double-click then pull): require deliberate pull distance.
+        const pullX = dropX + this.halfW - d.anchorX!;
+        const pullY = dropY + this.halfH - d.anchorY!;
         const dist = Math.hypot(pullX, pullY);
-        const rawPower = slingshotPower(dist, this.size);
-        const v = slingshotVelocity(pullAngle(pullX, pullY), rawPower, this.config.physics.throwPower);
+        const minSlingDist = Math.max(32, cssPetSize * SLINGSHOT_MIN_PULL_RATIO) / Math.sqrt(sensitivity);
         this.dragTrail = [];
-        this.emit('drag-end', { x: px, y: py, vx: v.vx, vy: v.vy });
-        this.startThrow(px, py, v.vx, v.vy);
-      } else {
-        let vel = estimateReleaseVelocity(this.dragTrail, performance.now(), this.config.physics);
-        const lastSample = this.dragTrail[this.dragTrail.length - 1];
-        const fresh = lastSample ? performance.now() - lastSample.t <= 150 : false;
-        if (!vel && fresh && Number.isFinite(e.screenX)) {
-          // Coalesced pointer streams flatten the trail to a single point; fall
-          // back to the average velocity from press to release (same dead zone +
-          // soft cap so careful placement still sets the pet down gently).
-          const dt = (performance.now() - d.pressT) / 1000;
-          const k = this.coordScale();
-          const raw = {
-            vx: ((e.screenX - d.sx) * k) / dt,
-            vy: ((e.screenY - d.sy) * k) / dt,
-          };
-          const rawSpeed = Math.hypot(raw.vx, raw.vy);
-          if (dt > 0.02 && rawSpeed > 1) {
-            const speed = softClampSpeed(rawSpeed) * this.config.physics.throwPower;
-            if (speed >= 500) {
-              vel = { vx: (raw.vx / rawSpeed) * speed, vy: (raw.vy / rawSpeed) * speed };
+        this.sendBounds(dropX, dropY);
+        if (dist >= minSlingDist) {
+          const rawPower = slingshotPower(dist, this.size);
+          const v = slingshotVelocity(pullAngle(pullX, pullY), rawPower, this.config.physics.throwPower);
+          this.emit('drag-end', { x: dropX, y: dropY, vx: v.vx, vy: v.vy });
+          this.startThrow(dropX, dropY, v.vx, v.vy);
+        } else {
+          const hull = this.geometry.hull;
+          if (hull.width > 0 && hull.height > 0) {
+            this.customPos = {
+              rx: (dropX + this.halfW - hull.x) / hull.width,
+              ry: (dropY + this.halfH - hull.y) / hull.height,
+            };
+          }
+          this.emit('drag-end', { x: dropX, y: dropY, vx: 0, vy: 0 });
+        }
+        return;
+      }
+
+      // Measure stillness BEFORE appending the release point so a brief pause before releasing
+      // is never erased (which previously caused accidental throws on normal drags).
+      const lastSampleBeforeUp = this.dragTrail[this.dragTrail.length - 1];
+      const idleBeforeUpMs = lastSampleBeforeUp ? Math.max(0, now - lastSampleBeforeUp.t) : Infinity;
+      const releaseDelta =
+        lastSampleBeforeUp && cssRx !== null && cssRy !== null
+          ? Math.hypot(cssRx - lastSampleBeforeUp.x, cssRy - lastSampleBeforeUp.y)
+          : 0;
+
+      if (cssRx !== null && cssRy !== null && !cancelled) {
+        if (!lastSampleBeforeUp) {
+          this.dragTrail.push({ t: now, x: cssRx, y: cssRy });
+        } else if (releaseDelta >= 1) {
+          this.dragTrail.push({ t: now, x: cssRx, y: cssRy });
+        }
+      }
+
+      let cssVel: { vx: number; vy: number } | null = null;
+      const stoppedBeforeUp = idleBeforeUpMs >= RELEASE_IDLE_MS && releaseDelta < 4;
+      if (!cancelled && sensitivity > 0 && this.config.physics.throwPower > 0 && !stoppedBeforeUp) {
+        const scaledMinDist = Math.min(60, Math.max(20, cssPetSize * 0.08));
+        cssVel = estimateReleaseVelocity(this.dragTrail, now, this.config.physics, {
+          sensitivity,
+          minDistance: scaledMinDist,
+          idleMs: idleBeforeUpMs,
+        });
+      }
+
+      // Coalesced pointer fallback: only when timestamps were flattened (< MIN_SPAN_MS),
+      // the user did not pause before releasing (<= 15ms), and genuinely flicked fast.
+      if (
+        !cssVel &&
+        !cancelled &&
+        sensitivity > 0 &&
+        this.config.physics.throwPower > 0 &&
+        !stoppedBeforeUp &&
+        lastSampleBeforeUp &&
+        cssRx !== null &&
+        cssRy !== null
+      ) {
+        const firstSample = this.dragTrail[0];
+        const trailSpanMs = firstSample ? lastSampleBeforeUp.t - firstSample.t : Infinity;
+        const isCoalesced = this.dragTrail.length <= 2 || trailSpanMs < MIN_SPAN_MS;
+        if (isCoalesced && idleBeforeUpMs <= 15) {
+          const totalDx = cssRx - d.moveX;
+          const totalDy = cssRy - d.moveY;
+          const totalDist = Math.hypot(totalDx, totalDy);
+          const minCoalescedDist = Math.max(MIN_THROW_DRAG_DIST * 1.5, cssPetSize * 0.12) / Math.sqrt(sensitivity);
+          const dtMs = now - d.moveT;
+          if (totalDist >= minCoalescedDist && dtMs >= MIN_SPAN_MS && dtMs <= RELEASE_WINDOW_MS) {
+            const rawVx = (totalDx / dtMs) * 1000;
+            const rawVy = (totalDy / dtMs) * 1000;
+            const rawSpeed = Math.hypot(rawVx, rawVy);
+            const deadZone = DEAD_ZONE_SPEED / sensitivity;
+            if (rawSpeed >= deadZone) {
+              const clampedSpeed = softClampSpeed(rawSpeed) * this.config.physics.throwPower;
+              if (clampedSpeed > 0) {
+                cssVel = { vx: (rawVx / rawSpeed) * clampedSpeed, vy: (rawVy / rawSpeed) * clampedSpeed };
+              }
             }
           }
         }
-        this.dragTrail = [];
-        this.emit('drag-end', { x: px, y: py, vx: vel?.vx ?? 0, vy: vel?.vy ?? 0 });
-        if (vel) {
-          this.startThrow(px, py, vel.vx, vel.vy);
-        } else {
-          const hull = this.geometry.hull;
+      }
+
+      this.dragTrail = [];
+      let physVx = cssVel ? cssVel.vx * k : 0;
+      let physVy = cssVel ? cssVel.vy * k : 0;
+      const physSpeed = Math.hypot(physVx, physVy);
+      if (physSpeed > MAX_THROW_SPEED) {
+        const s = MAX_THROW_SPEED / physSpeed;
+        physVx *= s;
+        physVy *= s;
+      }
+      this.emit('drag-end', { x: dropX, y: dropY, vx: physVx, vy: physVy });
+      this.sendBounds(dropX, dropY);
+      if (cssVel) {
+        this.startThrow(dropX, dropY, physVx, physVy);
+      } else {
+        const hull = this.geometry.hull;
+        if (hull.width > 0 && hull.height > 0) {
           this.customPos = {
-            rx: (px + this.halfW - hull.x) / hull.width,
-            ry: (py + this.halfH - hull.y) / hull.height,
+            rx: (dropX + this.halfW - hull.x) / hull.width,
+            ry: (dropY + this.halfH - hull.y) / hull.height,
           };
-          this.position();
         }
       }
     }
@@ -1745,67 +2051,254 @@ export class PetSprite {
   // ── Context menu ───────────────────────────────────────────────────────────
 
   private menuItems: MenuNode[] = [];
+  private menuAnchorLeft = 4;
+  private openSubmenus: Array<{
+    depth: number;
+    parentEl: HTMLElement;
+    subEl: HTMLElement;
+    side: 'right' | 'left' | 'top' | 'bottom' | 'overlay';
+    parentAnchorLeft: number;
+  }> = [];
 
   setMenuItems(items: MenuNode[]): void {
     this.menuItems = items;
-    if (this.menuOpen) this.renderMenu();
+    if (this.menuOpen) {
+      this.closeAllSubmenus();
+      const tree = this.buildMenuTree();
+      if (tree.length === 0) {
+        this.closeMenu();
+        return;
+      }
+      this.renderMenu(tree);
+      this.repositionOpenMenu();
+      this.syncInputRegions();
+    }
   }
 
   private buildMenuTree(): MenuNode[] {
+    return this.normalizeMenuNodes(this.menuItems);
+  }
+
+  private normalizeMenuNode(node: MenuNode): MenuNode | null {
+    if (node.id === '-') return { id: '-', label: '' };
+    if (node.disabled) return null;
+    if (node.children !== undefined) {
+      const children = this.normalizeMenuNodes(node.children);
+      if (children.length === 0) return null;
+      return { ...node, children };
+    }
+    return { ...node };
+  }
+
+  private normalizeMenuNodes(nodes: MenuNode[]): MenuNode[] {
+    if (!nodes.length) return [];
+    const grouped = new Map<string, MenuNode[]>();
+    for (const it of nodes) {
+      if (it.id === '-' || it.disabled) continue;
+      const g = it.group ?? '';
+      if (!g) continue;
+      if (!grouped.has(g)) grouped.set(g, []);
+      grouped.get(g)!.push(it);
+    }
+    const emittedGroups = new Set<string>();
+    const raw: MenuNode[] = [];
+    for (const it of nodes) {
+      if (it.id === '-') {
+        raw.push({ id: '-', label: '' });
+        continue;
+      }
+      if (it.disabled) continue;
+      const g = it.group ?? '';
+      if (!g) {
+        const normalized = this.normalizeMenuNode(it);
+        if (normalized) raw.push(normalized);
+        continue;
+      }
+      if (emittedGroups.has(g)) continue;
+      emittedGroups.add(g);
+      const list = grouped
+        .get(g)!
+        .map((x) => this.normalizeMenuNode(x))
+        .filter((x): x is MenuNode => x !== null);
+      if (list.length === 1) {
+        raw.push(list[0]!);
+      } else if (list.length > 1) {
+        raw.push({ id: 'group:' + g, label: g, children: list });
+      }
+    }
     const items: MenuNode[] = [];
-    const sleepSets = this.config.animations.sleep;
-    if (sleepSets && sleepSets.length) {
-      items.push({ id: 'action:sleep', label: this.sleeping ? '起来' : '睡觉', hint: 'S' });
-    }
-    items.push({ id: 'action:home', label: '回到初始位置' });
-    const cats = this.config.animations.categories ?? [];
-    const moveActions = this.config.animations.moves?.actions ?? [];
-    const actionChildren: MenuNode[] = [];
-    for (const c of cats) {
-      if (!c.actions.length) continue;
-      actionChildren.push({
-        id: 'cat:' + c.id,
-        label: c.id,
-        children: c.actions.map((a) => ({ id: 'anim:' + a, label: a })),
-      });
-    }
-    for (const m of moveActions) {
-      actionChildren.push({ id: 'move:' + m.name, label: m.name });
-    }
-    if (actionChildren.length) {
-      items.push({ id: 'action:actions', label: '动作', children: actionChildren });
-    }
-    if (this.menuItems.length) {
-      const groups = new Map<string, MenuNode[]>();
-      for (const it of this.menuItems) {
-        const g = it.group ?? '';
-        if (!groups.has(g)) groups.set(g, []);
-        groups.get(g)!.push(it);
+    for (const node of raw) {
+      if (node.id === '-') {
+        if (items.length === 0 || items[items.length - 1]!.id === '-') continue;
       }
-      for (const [g, list] of groups) {
-        if (!g) {
-          items.push(...list);
-        } else if (list.length === 1) {
-          items.push(list[0]!);
-        } else {
-          items.push({ id: 'group:' + g, label: g, children: list });
-        }
-      }
+      items.push(node);
+    }
+    if (items.length > 0 && items[items.length - 1]!.id === '-') {
+      items.pop();
     }
     return items;
   }
 
   openMenu(x: number, y: number): void {
+    this.stopMove();
+    const tree = this.buildMenuTree();
+    if (tree.length === 0) {
+      this.closeMenu();
+      return;
+    }
     this.menuOpen = true;
-    this.renderMenu();
+    this.renderMenu(tree);
     this.menuEl.classList.add('is-open');
-    const k = this.dpr();
-    const rect = this.menuEl.getBoundingClientRect();
-    const maxX = (window.innerWidth * k - rect.width * k - 8) / k;
-    const maxY = (window.innerHeight * k - rect.height * k - 8) / k;
-    this.menuEl.style.left = Math.max(4, Math.min(x, maxX)) + 'px';
-    this.menuEl.style.top = Math.max(4, Math.min(y, maxY)) + 'px';
+    this.positionMenuAt(x, y);
     this.syncInputBusy();
+  }
+
+  private detectScreenAvailScale(winOriginX: number, winOriginY: number, panel: Rect | null): number {
+    if (this.logicalSpace || typeof window === 'undefined' || !window.screen) return 0;
+    const scr = window.screen as Screen & { availLeft?: number; availTop?: number };
+    const aw = Number(scr.availWidth);
+    const ah = Number(scr.availHeight);
+    const ax = Number(scr.availLeft);
+    const ay = Number(scr.availTop);
+    if (!(aw > 0 && ah > 0 && Number.isFinite(ax) && Number.isFinite(ay))) return 0;
+
+    const dpr = this.dpr();
+    const rawSx = Number(window.screenX);
+    const rawSy = Number(window.screenY);
+    const match1 =
+      Number.isFinite(rawSx) &&
+      Number.isFinite(rawSy) &&
+      Math.abs(rawSx - winOriginX) <= 4 &&
+      Math.abs(rawSy - winOriginY) <= 4;
+    const matchDpr =
+      dpr !== 1 &&
+      Number.isFinite(rawSx) &&
+      Number.isFinite(rawSy) &&
+      Math.abs(rawSx * dpr - winOriginX) <= 4 &&
+      Math.abs(rawSy * dpr - winOriginY) <= 4;
+
+    if (matchDpr && !match1) return dpr;
+    if (match1 && !matchDpr) return 1;
+    if (match1 && matchDpr) {
+      const panelW = panel ? panel.width : aw;
+      return dpr !== 1 && Math.abs(scr.width * dpr - panelW) < Math.abs(scr.width - panelW) ? dpr : 1;
+    }
+    return 0;
+  }
+
+  private readScreenWorkArea(): ScreenWorkArea | undefined {
+    if (this.logicalSpace || typeof window === 'undefined' || !window.screen) return undefined;
+    const scr = window.screen as Screen & { availLeft?: number; availTop?: number };
+    const aw = Number(scr.availWidth);
+    const ah = Number(scr.availHeight);
+    const ax = Number(scr.availLeft);
+    const ay = Number(scr.availTop);
+    if (!(aw > 0 && ah > 0 && Number.isFinite(ax) && Number.isFinite(ay))) return undefined;
+    const winX = this.pos ? this.pos.x - this.margin.l : 0;
+    const winY = this.pos ? this.pos.y - this.margin.t : 0;
+    const cx = this.pos ? this.pos.x + this.halfW : this.margin.l + this.halfW;
+    const cy = this.pos ? this.pos.y + this.halfH : this.margin.t + this.halfH;
+    const area = this.geometry.areas.length ? resolveRect(this.geometry.areas, cx, cy) : null;
+    const panel =
+      area && this.geometry.panels.length === this.geometry.areas.length
+        ? this.geometry.panels[this.geometry.areas.indexOf(area)] ?? area
+        : area;
+    let scale = this.detectScreenAvailScale(winX, winY, panel);
+    if (scale === 0 && !panel) scale = 1;
+    if (scale === 0) return undefined;
+    return {
+      winX: Math.round(winX),
+      winY: Math.round(winY),
+      x: Math.round(ax * scale),
+      y: Math.round(ay * scale),
+      width: Math.round(aw * scale),
+      height: Math.round(ah * scale),
+    };
+  }
+
+  private getVisibleScreenArea(): Rect | null {
+    const winOriginX = this.pos ? this.pos.x - this.margin.l : 0;
+    const winOriginY = this.pos ? this.pos.y - this.margin.t : 0;
+    const cx = this.pos ? this.pos.x + this.halfW : this.margin.l + this.halfW;
+    const cy = this.pos ? this.pos.y + this.halfH : this.margin.t + this.halfH;
+    const areas = this.geometry.areas;
+    const panels = this.geometry.panels;
+    let rect: Rect | null = areas.length > 0 ? resolveRect(areas, cx, cy) ?? areas[0]! : null;
+    const panel: Rect | null =
+      rect && panels.length === areas.length ? panels[areas.indexOf(rect)] ?? rect : rect;
+
+    if (!this.logicalSpace && typeof window !== 'undefined' && window.screen) {
+      const scr = window.screen as Screen & { availLeft?: number; availTop?: number };
+      const aw = Number(scr.availWidth);
+      const ah = Number(scr.availHeight);
+      const ax = Number(scr.availLeft);
+      const ay = Number(scr.availTop);
+      if (aw > 0 && ah > 0 && Number.isFinite(ax) && Number.isFinite(ay)) {
+        let scale = this.detectScreenAvailScale(winOriginX, winOriginY, panel);
+        if (scale === 0 && !rect) scale = 1;
+        if (scale > 0) {
+          const work: Rect = {
+            x: ax * scale,
+            y: ay * scale,
+            width: aw * scale,
+            height: ah * scale,
+          };
+          if (rect) {
+            const ix1 = Math.max(rect.x, work.x);
+            const iy1 = Math.max(rect.y, work.y);
+            const ix2 = Math.min(rect.x + rect.width, work.x + work.width);
+            const iy2 = Math.min(rect.y + rect.height, work.y + work.height);
+            if (ix2 - ix1 >= 40 && iy2 - iy1 >= 40) {
+              rect = { x: ix1, y: iy1, width: ix2 - ix1, height: iy2 - iy1 };
+            } else if (!this.pos) {
+              rect = work;
+            }
+          } else {
+            rect = work;
+          }
+        }
+      }
+    }
+    return rect;
+  }
+
+  private getVisibleWindowBounds(): LocalBounds {
+    const winOriginX = this.pos ? this.pos.x - this.margin.l : 0;
+    const winOriginY = this.pos ? this.pos.y - this.margin.t : 0;
+    return computeVisibleWindowBounds({
+      winOriginX,
+      winOriginY,
+      coordScale: this.coordScale(),
+      viewW: window.innerWidth,
+      viewH: window.innerHeight,
+      screenArea: this.getVisibleScreenArea(),
+    });
+  }
+
+  private positionMenuAt(x: number, y: number): void {
+    this.menuEl.style.maxHeight = '';
+    const rect = this.menuEl.getBoundingClientRect();
+    const bounds = this.getVisibleWindowBounds();
+    const placed = resolveMenuPosition({
+      x,
+      y,
+      menuW: rect.width,
+      menuH: rect.height,
+      bounds,
+      pad: 6,
+    });
+    if (rect.height > placed.maxHeight) {
+      this.menuEl.style.maxHeight = placed.maxHeight + 'px';
+    }
+    this.menuAnchorLeft = placed.x;
+    this.menuEl.style.left = placed.x + 'px';
+    this.menuEl.style.top = placed.y + 'px';
+  }
+
+  private repositionOpenMenu(): void {
+    const curLeft = this.menuAnchorLeft;
+    const curTop = parseFloat(this.menuEl.style.top) || 4;
+    this.positionMenuAt(curLeft, curTop);
   }
 
   closeMenu(): void {
@@ -1817,17 +2310,29 @@ export class PetSprite {
     this.syncInputBusy();
   }
 
+  private closeSubmenusAfterDepth(depth: number): void {
+    while (this.openSubmenus.length > 0 && this.openSubmenus[this.openSubmenus.length - 1]!.depth > depth) {
+      const entry = this.openSubmenus.pop()!;
+      entry.subEl.remove();
+      entry.parentEl.style.left = entry.parentAnchorLeft + 'px';
+    }
+  }
+
   private closeAllSubmenus(): void {
+    while (this.openSubmenus.length > 0) {
+      const entry = this.openSubmenus.pop()!;
+      entry.subEl.remove();
+      entry.parentEl.style.left = entry.parentAnchorLeft + 'px';
+    }
     for (const el of [...document.querySelectorAll('.pet-submenu')]) el.remove();
   }
 
-  private renderMenu(): void {
+  private renderMenu(tree = this.buildMenuTree()): void {
     this.menuEl.innerHTML = '';
-    const tree = this.buildMenuTree();
-    for (const node of tree) this.menuEl.appendChild(this.renderMenuNode(node, this.menuEl));
+    for (const node of tree) this.menuEl.appendChild(this.renderMenuNode(node, this.menuEl, 0));
   }
 
-  private renderMenuNode(node: MenuNode, container: HTMLElement): HTMLElement {
+  private renderMenuNode(node: MenuNode, container: HTMLElement, depth: number): HTMLElement {
     if (node.id === '-') {
       const sep = document.createElement('div');
       sep.className = 'pet-menu-sep';
@@ -1851,24 +2356,60 @@ export class PetSprite {
       el.appendChild(chev);
       let sub: HTMLElement | null = null;
       el.addEventListener('mouseenter', () => {
-        this.closeAllSubmenus();
+        this.closeSubmenusAfterDepth(depth);
+        const parentAnchorLeft =
+          container === this.menuEl
+            ? this.menuAnchorLeft
+            : parseFloat(container.style.left) || container.getBoundingClientRect().left;
+        if (container === this.menuEl) {
+          this.menuEl.style.left = this.menuAnchorLeft + 'px';
+        }
+        const cr = container.getBoundingClientRect();
+        const r = el.getBoundingClientRect();
         sub = document.createElement('div');
         sub.className = 'pet-submenu is-open';
-        for (const child of node.children!) sub.appendChild(this.renderMenuNode(child, sub));
-        // 子菜单挂 body、视口坐标定位：塞进父菜单容器会被其滚动区计入宽度，
-        // 在父菜单底部冒出横向滚动条。右放不下翻左侧，纵向夹进窗口。
+        for (const child of node.children!) sub.appendChild(this.renderMenuNode(child, sub, depth + 1));
+        // 级联子菜单挂 body、在可见工作区坐标定位：与父菜单并排（不堆叠遮挡），
+        // 同时避开其它已展开的祖先菜单，支持三级及以上任意深度级联。
         document.body.appendChild(sub);
-        const r = el.getBoundingClientRect();
-        const cr = container.getBoundingClientRect();
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
+        const bounds = this.getVisibleWindowBounds();
+        sub.style.maxHeight = '';
         const sr = sub.getBoundingClientRect();
-        let x = cr.right - 6;
-        if (x + sr.width > vw - 4) x = cr.left - sr.width + 6;
-        x = Math.max(4, Math.min(x, vw - sr.width - 4));
-        const y = Math.max(4, Math.min(r.top - 6, vh - sr.height - 4));
-        sub.style.left = x + 'px';
-        sub.style.top = y + 'px';
+        const avoidRects: LocalBounds[] = [];
+        if (depth > 0 && this.menuEl) {
+          const mr = this.menuEl.getBoundingClientRect();
+          avoidRects.push({ left: mr.left, top: mr.top, right: mr.right, bottom: mr.bottom });
+        }
+        for (const entry of this.openSubmenus) {
+          if (entry.parentEl === container) continue;
+          const er = entry.subEl.getBoundingClientRect();
+          avoidRects.push({ left: er.left, top: er.top, right: er.right, bottom: er.bottom });
+        }
+        const placed = resolveSubmenuPosition({
+          parentRect: { left: cr.left, top: cr.top, right: cr.right, bottom: cr.bottom },
+          itemRect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+          subW: sr.width,
+          subH: sr.height,
+          bounds,
+          pad: 6,
+          bridge: 2,
+          avoidRects,
+        });
+        if (placed.adjustedParentX !== undefined) {
+          container.style.left = placed.adjustedParentX + 'px';
+        }
+        if (sr.height > placed.maxHeight) {
+          sub.style.maxHeight = placed.maxHeight + 'px';
+        }
+        sub.style.left = placed.x + 'px';
+        sub.style.top = placed.y + 'px';
+        this.openSubmenus.push({
+          depth: depth + 1,
+          parentEl: container,
+          subEl: sub,
+          side: placed.side,
+          parentAnchorLeft,
+        });
         this.syncInputRegions();
       });
       el.addEventListener('mouseleave', (e) => {
@@ -1876,6 +2417,13 @@ export class PetSprite {
         if (to && sub && sub.contains(to)) return;
       });
     } else {
+      el.addEventListener('mouseenter', () => {
+        const nextEntry = this.openSubmenus[depth];
+        if (nextEntry && nextEntry.side !== 'top' && nextEntry.side !== 'bottom') {
+          this.closeSubmenusAfterDepth(depth);
+          this.syncInputRegions();
+        }
+      });
       el.addEventListener('click', (e) => {
         e.stopPropagation();
         this.dispatchMenuAction(node.id);
@@ -1886,41 +2434,7 @@ export class PetSprite {
   }
 
   private dispatchMenuAction(id: string): void {
-    if (id.startsWith('action:')) {
-      const action = id.slice(7);
-      if (action === 'sleep') {
-        if (this.sleeping) this.requestWake();
-        else this.requestSleep();
-        this.emit('menu-action', { action });
-        return;
-      }
-      if (action === 'home') {
-        this.goHome();
-        this.emit('menu-action', { action });
-        return;
-      }
-      return; // submenu headers
-    }
-    if (id.startsWith('anim:')) {
-      const name = id.slice(5);
-      this.stopMove();
-      this.stopThrow();
-      // Text-bearing animations must not be mirrored: face left before playing.
-      const noMirror = (this.config.animations.categories ?? []).some(
-        (c) => c.noMirror && c.actions.includes(name),
-      );
-      if (noMirror && this._facing === 'right') this.facing = 'left';
-      this.playOnce(name);
-      this.emit('menu-action', { action: 'play', name });
-      return;
-    }
-    if (id.startsWith('move:')) {
-      const name = id.slice(5);
-      this.tryMove(name);
-      this.emit('menu-action', { action: 'move', name });
-      return;
-    }
-    if (id.startsWith('cat:') || id.startsWith('group:')) return;
+    if (id.startsWith('group:')) return;
     this.emit('menu-click', { menuId: id });
   }
 
@@ -1935,15 +2449,18 @@ export class PetSprite {
           return;
         }
         if (cmd.url) {
+          this.stopMove();
           this.playUrlOnce(cmd.url, cmd.playbackId ?? null);
           return;
         }
         if (cmd.facing) this.facing = cmd.facing;
         if (cmd.squash) this.pendingSquash = true;
         // Optional simultaneous move: the move driver animates the window while
-        // the animation plays; without `move` the pet only changes animation.
+        // the animation plays; without `move` stop any in-progress wander move.
         if (cmd.move) {
           this.moveToCenter(cmd.move.x, cmd.move.y, cmd.move.mode, cmd.move.duration ?? 0);
+        } else {
+          this.stopMove();
         }
         if (cmd.loop) {
           this.anim = cmd.name!;
@@ -1974,6 +2491,11 @@ export class PetSprite {
         this.throwAcrossScreens = Boolean(cmd.enabled);
         (this.config as { throwAcrossScreens?: boolean }).throwAcrossScreens = this.throwAcrossScreens;
         return;
+      case 'throw-sensitivity':
+        this.throwSensitivity = normalizeThrowSensitivity(cmd.sensitivity, DEFAULT_THROW_SENSITIVITY);
+        (this.config as { throwSensitivity?: number }).throwSensitivity = this.throwSensitivity;
+        (this.config.physics as { throwSensitivity?: number }).throwSensitivity = this.throwSensitivity;
+        return;
       case 'sleep':
         this.setSleep({ sleeping: true, start: cmd.start, loop: cmd.loop, end: cmd.end });
         return;
@@ -1986,16 +2508,30 @@ export class PetSprite {
       case 'set-config':
         this.applyNewConfig(cmd.config);
         return;
+      case 'resize':
+        this.applyResize(cmd.config, cmd.x, cmd.y);
+        return;
       case 'geometry':
         this.setGeometry(cmd.geometry, cmd.home);
         return;
-      case 'window-pos':
+      case 'window-pos': {
+        const nextX = Math.round(cmd.x);
+        const nextY = Math.round(cmd.y);
         if (!this.dragState.active && !this.throwState && !this.moveRef && !this.posFollowRef) {
-          this.pos = { x: Math.round(cmd.x), y: Math.round(cmd.y) };
+          this.pos = { x: nextX, y: nextY };
           this.updateBubblePlacement(this.pos.x, this.pos.y);
           this.markPoseDirty();
+        } else if (this.dragState.active && !this.dragState.dragging) {
+          this.pendingWindowPos = { x: nextX, y: nextY };
+          this.pos = { x: nextX, y: nextY };
+          this.dragState.petX = nextX;
+          this.dragState.petY = nextY;
+          this.dragState.anchorX = nextX + this.halfW;
+          this.dragState.anchorY = nextY + this.halfH;
+          this.updateBubblePlacement(nextX, nextY);
         }
         return;
+      }
       case 'hit':
         this.onDeskHit(cmd.vx, cmd.vy);
         return;
@@ -2039,11 +2575,69 @@ export class PetSprite {
     Object.assign(this.config as unknown as Record<string, unknown>, config as unknown as Record<string, unknown>);
     this.geometry = config.geometry;
     this.throwAcrossScreens = config.throwAcrossScreens ?? !config.physics.confineToScreen;
+    this.throwSensitivity = normalizeThrowSensitivity(
+      config.throwSensitivity ?? config.physics.throwSensitivity,
+      DEFAULT_THROW_SENSITIVITY,
+    );
     this.logicalSpace = config.logicalSpace === true;
     this.motionScale = config.motionScale && config.motionScale > 0 ? config.motionScale : 1;
+    this.recomputeLayoutMetrics();
+    this.space = null;
+    this.applyLayout();
+    if (this.pos) this.updateBubblePlacement(this.pos.x, this.pos.y);
+    this.renderBubble();
+  }
+
+  private applyResize(config: RendererConfig, x: number, y: number): void {
+    if (this.menuOpen) this.closeMenu();
+    if (this.throwState) this.stopThrow();
+    if (this.moveRef || this.posFollowRef) this.stopMove();
+    if (this.dragState.active) {
+      this.dragState.active = false;
+      this.dragState.dragging = false;
+      this.lastPointer = null;
+      this.hitEl.classList.remove('dragging');
+      this.stage.classList.remove('is-held');
+      this.stopDragFollow();
+      this.applyStageTransform();
+      this.syncInputBusy();
+    }
+    Object.assign(this.config as unknown as Record<string, unknown>, config as unknown as Record<string, unknown>);
+    this.geometry = config.geometry;
+    this.throwAcrossScreens = config.throwAcrossScreens ?? !config.physics.confineToScreen;
+    this.throwSensitivity = normalizeThrowSensitivity(
+      config.throwSensitivity ?? config.physics.throwSensitivity,
+      DEFAULT_THROW_SENSITIVITY,
+    );
+    this.logicalSpace = config.logicalSpace === true;
+    this.motionScale = config.motionScale && config.motionScale > 0 ? config.motionScale : 1;
+    this.recomputeLayoutMetrics();
     this.space = null;
     this.applyLayout();
     this.renderBubble();
+
+    const clamped = clampBoxToRegion({
+      areas: this.geometry.areas,
+      panels: this.geometry.panels,
+      x,
+      y,
+      size: this.size,
+      sideAllow: this.sideAllow,
+      topAllow: this.topAllow,
+      marginT: this.margin.t,
+      allowNegativeWinY: this.allowNegativeWinY(),
+      allowCross: false,
+    });
+    this.pos = { x: Math.round(clamped.x), y: Math.round(clamped.y) };
+    const hull = this.geometry.hull;
+    if (hull.width > 0 && hull.height > 0) {
+      this.customPos = {
+        rx: (this.pos.x + this.halfW - hull.x) / hull.width,
+        ry: (this.pos.y + this.halfH - hull.y) / hull.height,
+      };
+    }
+    this.updateBubblePlacement(this.pos.x, this.pos.y);
+    this.reportPose();
   }
 
   /** Boot: place the pet and start the chain. */
@@ -2052,6 +2646,7 @@ export class PetSprite {
     if (this.config.animations.idle.length) {
       this.playOnce(pick(this.config.animations.idle));
     }
-    this.emit('ready', { petId: this.config.petId });
+    const screenWorkArea = this.readScreenWorkArea();
+    this.emit('ready', { petId: this.config.petId, ...(screenWorkArea ? { screenWorkArea } : {}) });
   }
 }
