@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { EventEmitter } from 'node:events';
 import { PetApp } from '../src/host/app.js';
 import { Pet } from '../src/host/pet.js';
 import type { PetWindow } from '../src/host/pet-window.js';
@@ -477,7 +478,23 @@ describe('Empty-by-default context menu and caller-specified menu API', () => {
   });
 
   test('PetApp.applyScreenWorkArea attaches Windows taskbar inset and adjusts corner home without moving custom-positioned pets', () => {
-    const app = new PetApp({ platform: 'win32', taskbarWatchdog: false, topmostWatchdog: false });
+    // Construct PetApp without initializing native GTK/X11 so this test passes reliably in headless Linux CI.
+    const monList = [{ name: 'Primary', scaleFactor: 1, position: { x: 0, y: 0 }, size: { width: 2560, height: 1440 } }];
+    const app = Object.create(PetApp.prototype) as PetApp & Record<string, unknown>;
+    app.options = { platform: 'win32', taskbarWatchdog: false, topmostWatchdog: false };
+    app.emitter = new EventEmitter();
+    app.pets = new Map();
+    app.pendingPets = [];
+    app.collisionCooldown = new Map();
+    app.monitorsCache = monList;
+    app.primaryIndexCache = 0;
+    app.monitorsKey = '';
+    app.tray = null;
+    app.started = false;
+    app.disposed = false;
+    app.monitorTimer = null;
+    app.utilityWindow = null;
+
     try {
       const petCorner = app.createPet({
         id: 'br-corner',

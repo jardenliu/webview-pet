@@ -430,7 +430,7 @@ export class PetApp {
     this.utilityWindow = null;
     this.emitter.emit('quit');
     try {
-      this.app.exit();
+      this.app?.exit();
     } catch {
       /* already exiting */
     }
