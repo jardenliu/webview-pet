@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import { normalizeClickThroughMode } from '../shared/click-through.js';
 import { bodyPixelBox, collidePet, rectsOverlap } from '../shared/physics.js';
 import type { ClickThroughMode, PetConfig, PhysicsParams, Rect } from '../shared/types.js';
-import { buildRendererConfig, computeWindowMetrics, type MonitorLike } from './geometry.js';
+import { buildRendererConfig, computeWindowMetrics, resolveMonitorsForPlatform, type MonitorLike } from './geometry.js';
 import { configureMacOSApplication, initMacOSWindowBridge } from './macos-window.js';
 import { Pet } from './pet.js';
 import { PetWindow, type FlightState } from './pet-window.js';
@@ -298,7 +298,12 @@ export class PetApp {
     if (platform === 'darwin' && (this.options.macosAccessory ?? true)) {
       configureMacOSApplication({ accessory: true });
     }
-    for (const pet of this.pendingPets.splice(0)) this.attachPet(pet);
+    this.monitorsCache = null;
+    const monitors = this.getMonitors();
+    for (const pet of this.pendingPets.splice(0)) {
+      pet.applyMonitors(monitors, this.primaryIndexCache);
+      this.attachPet(pet);
+    }
     this.createTray();
     this.startMonitorWatch();
     this.emitter.emit('ready');
@@ -414,12 +419,17 @@ export class PetApp {
   }
 
   private monitorKey(): string {
-    return this.getMonitors()
-      .map((m) => `${m.position.x},${m.position.y},${m.size.width}x${m.size.height}@${m.scaleFactor}`)
+    const monitors = this.getMonitors();
+    return `${this.primaryIndexCache}:` + monitors
+      .map((m) => {
+        const ins = m.insets;
+        const insKey = ins ? `/${ins.left},${ins.top},${ins.right},${ins.bottom}` : '';
+        return `${m.position.x},${m.position.y},${m.size.width}x${m.size.height}@${m.scaleFactor}${insKey}`;
+      })
       .join('|');
   }
 
-  /** Current monitor descriptors (physical pixels). */
+  /** Current monitor descriptors (physical pixels on Win/Linux; AppKit logical points on macOS). */
   getMonitors(): MonitorLike[] {
     if (this.monitorsCache) return this.monitorsCache;
     try {
@@ -428,15 +438,17 @@ export class PetApp {
       // would queue application-close-requested and kill the app at startup.)
       const anyWin = [...this.pets.values()].find((p) => p.window)?.window?.win;
       const win = anyWin ?? this.ensureUtilityWindow();
-      const monitors = win.getAvailableMonitors().map((m) => ({
+      const raw = win.getAvailableMonitors().map((m) => ({
         name: m.name,
         scaleFactor: m.scaleFactor,
         size: { width: m.size.width, height: m.size.height },
         position: { x: m.position.x, y: m.position.y },
       }));
+      const resolved = resolveMonitorsForPlatform(raw, this.options.platform ?? process.platform, this.primaryIndexCache);
+      const monitors = resolved.monitors;
       if (monitors.length > 0) {
         this.monitorsCache = monitors;
-        this.primaryIndexCache = this.detectPrimaryIndex(win, monitors);
+        this.primaryIndexCache = resolved.logicalSpace ? 0 : this.detectPrimaryIndex(win, monitors);
       }
       return monitors.length > 0 ? monitors : this.fallbackMonitor();
     } catch {

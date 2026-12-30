@@ -332,6 +332,7 @@ export type HostCommand =
   | { t: 'freeze'; frozen: boolean }
   | { t: 'set-config'; config: RendererConfig }
   | { t: 'geometry'; geometry: DisplayGeometry; home: { x: number; y: number } }
+  | { t: 'window-pos'; x: number; y: number }
   | { t: 'hit'; vx: number; vy: number }
   | { t: 'squash'; amount: number }
   | { t: 'home' }
@@ -452,11 +453,21 @@ export interface RendererConfig {
     marginR: number;
     marginB: number;
     bottomPad: number;
+    /** Transparent strip above the hit-box inside the video box (physical px). */
+    topAllow?: number;
   };
   /** Home position: pet bounding-box top-left in physical screen px. */
   home: { x: number; y: number };
-  /** Multi-monitor geometry (physical px). */
+  /** Multi-monitor geometry (physical px on Win/Linux; AppKit logical points on macOS when logicalSpace is true). */
   geometry: DisplayGeometry;
+  /**
+   * True on macOS when host & renderer operate in unified AppKit logical desktop
+   * points so mixed-DPI multi-monitor setups (e.g. 2x Retina + 1x QHD) share a
+   * single continuous coordinate space with no seam jump or hit-testing drift.
+   */
+  logicalSpace?: boolean;
+  /** Scale divisor applied when converting configured physical size into logicalSpace. */
+  motionScale?: number;
   hoverReleaseMs: number;
   /** Initial click-through policy for this pet window. Default `'auto'`. */
   clickThrough?: ClickThroughMode;

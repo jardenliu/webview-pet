@@ -17,12 +17,22 @@ import type {
   RendererConfig,
   Rect,
 } from '../shared/types.js';
+import { getMacOSScreenInsets, isMacOSLogicalCoordinateAvailable } from './macos-window.js';
+
+export interface MonitorInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
 
 export interface MonitorLike {
   name?: string;
   scaleFactor: number;
   size: { width: number; height: number };
   position: { x: number; y: number };
+  /** Optional usable work-area insets in physical pixels (menu bar / taskbar / Dock). */
+  insets?: MonitorInsets;
 }
 
 /** Convert monitor descriptors into physical-pixel rectangles. */
@@ -49,12 +59,180 @@ export const boundingRect = (rects: Rect[]): Rect => {
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 };
 
+export interface ResolvedMonitors {
+  monitors: MonitorLike[];
+  /** True when coordinates are in unified AppKit logical desktop points (macOS). */
+  logicalSpace: boolean;
+  /** Primary display scale factor divisor used to convert configured physical size into logical points. */
+  displayScale: number;
+}
+
+/**
+ * Resolve monitor descriptors for the active platform.
+ *
+ * On macOS with native AppKit logical positioning available, converts displays
+ * into unified AppKit logical desktop points (`logicalSpace: true`) so mixed-DPI
+ * multi-monitor setups (e.g. 2x Retina + 1x QHD) never have overlapping monitor
+ * bounds, seam position jumps, or primary-scaled cursor hit-testing bugs.
+ *
+ * Otherwise attaches per-screen macOS work-area insets (menu bar & Dock) onto
+ * physical monitor descriptors when available.
+ */
+export const resolveMonitorsForPlatform = (
+  monitors: MonitorLike[],
+  platform: string,
+  primaryIndex = 0,
+): ResolvedMonitors => {
+  if (platform !== 'darwin') {
+    return { monitors, logicalSpace: false, displayScale: 1 };
+  }
+  const screens = getMacOSScreenInsets();
+  if (!screens || screens.length === 0) {
+    return { monitors, logicalSpace: false, displayScale: 1 };
+  }
+
+  const canUseLogical =
+    isMacOSLogicalCoordinateAvailable() &&
+    screens.every(
+      (s) =>
+        s.logical &&
+        Number.isFinite(s.logical.x) &&
+        Number.isFinite(s.logical.y) &&
+        Number.isFinite(s.logical.width) &&
+        Number.isFinite(s.logical.height),
+    );
+
+  if (canUseLogical) {
+    // If caller already passed logical monitors (matching NSScreen logical bounds + insets),
+    // keep them directly; otherwise map each NSScreen into unified AppKit logical space.
+    const used = new Set<number>();
+    const allAlreadyLogical =
+      monitors.length === screens.length &&
+      monitors.every((m) =>
+        screens.some(
+          (s) =>
+            s.logical &&
+            Math.abs(m.position.x - s.logical.x) <= 2 &&
+            Math.abs(m.position.y - s.logical.y) <= 2 &&
+            Math.abs(m.size.width - s.logical.width) <= 2 &&
+            Math.abs(m.size.height - s.logical.height) <= 2 &&
+            m.insets !== undefined,
+        ),
+      );
+
+    const logicalMonitors: MonitorLike[] = allAlreadyLogical
+      ? monitors
+      : screens.map((s) => {
+          let name: string | undefined;
+          // Try to preserve original monitor name by matching physical or logical bounds.
+          let bestIdx = monitors.findIndex(
+            (m, i) =>
+              !used.has(i) &&
+              ((Math.abs(m.position.x - s.x) <= 2 &&
+                Math.abs(m.position.y - s.y) <= 2 &&
+                Math.abs(m.size.width - s.width) <= 2 &&
+                Math.abs(m.size.height - s.height) <= 2) ||
+                (s.logical &&
+                  Math.abs(m.position.x - s.logical.x) <= 2 &&
+                  Math.abs(m.position.y - s.logical.y) <= 2 &&
+                  Math.abs(m.size.width - s.logical.width) <= 2 &&
+                  Math.abs(m.size.height - s.logical.height) <= 2)),
+          );
+          if (bestIdx < 0 && monitors.length === screens.length && !used.has(screens.indexOf(s))) {
+            bestIdx = screens.indexOf(s);
+          }
+          if (bestIdx >= 0) {
+            used.add(bestIdx);
+            name = monitors[bestIdx]?.name;
+          }
+          return {
+            name,
+            scaleFactor: s.scaleFactor,
+            position: { x: Math.round(s.logical.x), y: Math.round(s.logical.y) },
+            size: { width: Math.round(s.logical.width), height: Math.round(s.logical.height) },
+            insets: s.insets,
+          };
+        });
+
+    const pIdx = Math.max(0, Math.min(primaryIndex, logicalMonitors.length - 1));
+    const primaryScale = logicalMonitors[pIdx]?.scaleFactor || 1;
+    return {
+      monitors: logicalMonitors,
+      logicalSpace: true,
+      displayScale: Math.max(1, primaryScale),
+    };
+  }
+
+  // Fallback (e.g. unit test mock without logical positioning): attach insets onto physical monitors.
+  if (monitors.length === 0 || monitors.every((m) => m.insets !== undefined)) {
+    return { monitors, logicalSpace: false, displayScale: 1 };
+  }
+  const used = new Set<number>();
+  const withInsets = monitors.map((m) => {
+    if (m.insets !== undefined) {
+      const idx = screens.findIndex(
+        (s, i) => !used.has(i) && Math.abs(s.x - m.position.x) <= 2 && Math.abs(s.y - m.position.y) <= 2,
+      );
+      if (idx >= 0) used.add(idx);
+      return m;
+    }
+    let matchIdx = screens.findIndex(
+      (s, i) =>
+        !used.has(i) &&
+        Math.abs(s.x - m.position.x) <= 2 &&
+        Math.abs(s.y - m.position.y) <= 2 &&
+        Math.abs(s.width - m.size.width) <= 2 &&
+        Math.abs(s.height - m.size.height) <= 2,
+    );
+    if (matchIdx < 0) {
+      let bestDist = Infinity;
+      for (let i = 0; i < screens.length; i++) {
+        if (used.has(i)) continue;
+        const s = screens[i]!;
+        const dist =
+          Math.hypot(s.x - m.position.x, s.y - m.position.y) +
+          Math.hypot(s.width - m.size.width, s.height - m.size.height);
+        if (dist < bestDist) {
+          bestDist = dist;
+          matchIdx = i;
+        }
+      }
+    }
+    if (matchIdx < 0) return m;
+    used.add(matchIdx);
+    return { ...m, insets: screens[matchIdx]!.insets };
+  });
+  return { monitors: withInsets, logicalSpace: false, displayScale: 1 };
+};
+
+/**
+ * Attach per-screen macOS work-area insets (menu bar & Dock) onto monitor
+ * descriptors when running on darwin and `insets` are not already set.
+ */
+export const withMacOSScreenInsets = (monitors: MonitorLike[], platform: string): MonitorLike[] =>
+  resolveMonitorsForPlatform(monitors, platform).monitors;
+
 /** Build the display geometry block shared with the renderer. */
 export const buildGeometry = (monitors: MonitorLike[]): DisplayGeometry => {
-  const areas = monitorRects(monitors);
+  const panels = monitorRects(monitors);
+  const areas = monitors.map((m, i) => {
+    const p = panels[i]!;
+    const ins = m.insets;
+    if (!ins) return { ...p };
+    const left = Math.max(0, Math.min(p.width, ins.left));
+    const top = Math.max(0, Math.min(p.height, ins.top));
+    const right = Math.max(0, Math.min(p.width - left, ins.right));
+    const bottom = Math.max(0, Math.min(p.height - top, ins.bottom));
+    return {
+      x: p.x + left,
+      y: p.y + top,
+      width: Math.max(1, p.width - left - right),
+      height: Math.max(1, p.height - top - bottom),
+    };
+  });
   return {
     areas,
-    panels: areas.map((r) => ({ ...r })),
+    panels,
     hull: boundingRect(areas),
   };
 };
@@ -72,6 +250,8 @@ export interface WindowMetrics {
   canvasH: number;
   hitRect: { x: number; y: number; w: number; h: number };
   sideAllow: number;
+  /** Transparent strip above the pet hit-box inside the video box (physical px). */
+  topAllow: number;
 }
 
 export const computeWindowMetrics = (o: {
@@ -87,6 +267,7 @@ export const computeWindowMetrics = (o: {
   const bubbleReserve = o.bubbleReserve ?? o.fontSize * 7 + 24;
   const marginT = Math.max(m, bubbleReserve);
   const hb = o.hitBox ?? DEFAULT_HIT_BOX;
+  const topAllow = bottomPad + (hb.y0 / CANVAS_H) * canvasH;
   return {
     width: size + m + m,
     height: canvasH + bottomPad + marginT + m,
@@ -106,6 +287,7 @@ export const computeWindowMetrics = (o: {
       h: ((hb.y1 - hb.y0) / CANVAS_H) * canvasH,
     },
     sideAllow: (hb.x0 / 640) * size,
+    topAllow,
   };
 };
 
@@ -115,6 +297,7 @@ export const computeHome = (
   size: number,
   geometry: DisplayGeometry,
   primaryIndex = 0,
+  options?: { topAllow?: number },
 ): { x: number; y: number } => {
   if (spec && Number.isFinite(spec.x) && Number.isFinite(spec.y)) {
     return { x: spec.x!, y: spec.y! };
@@ -129,6 +312,7 @@ export const computeHome = (
     W: geometry.hull.width,
     H: geometry.hull.height,
     area,
+    topAllow: options?.topAllow ?? 0,
   });
 };
 
@@ -141,6 +325,8 @@ export const buildRendererConfig = (o: {
   metrics: WindowMetrics;
   geometry: DisplayGeometry;
   home: { x: number; y: number };
+  logicalSpace?: boolean;
+  motionScale?: number;
   font: { family: string; size: number; file: string | null };
   physics: RendererConfig['physics'];
   animations: RendererConfig['animations'];
@@ -182,9 +368,12 @@ export const buildRendererConfig = (o: {
     marginR: o.metrics.marginR,
     marginB: o.metrics.marginB,
     bottomPad: o.metrics.bottomPad,
+    topAllow: o.metrics.topAllow,
   },
   home: o.home,
   geometry: o.geometry,
+  logicalSpace: o.logicalSpace,
+  motionScale: o.motionScale,
   hoverReleaseMs: o.hoverReleaseMs,
   clickThrough: o.clickThrough,
 });

@@ -32,10 +32,18 @@ export {
   initMacOSWindowBridge,
   configureMacOSApplication,
   configureMacOSWindow,
+  getMacOSScreenInsets,
+  setMacOSWindowPosition,
+  getMacOSWindowPosition,
+  getMacOSCursorPosition,
   isMacOSNativeEnhancementAvailable,
+  isMacOSLogicalCoordinateAvailable,
   type MacOSWindowConfig,
   type MacOSWindowBridge,
   type MacOSBridgeKind,
+  type MacOSPoint,
+  type MacOSScreenInsets,
+  type MacOSScreenGeometry,
 } from './host/macos-window.js';
 export {
   Pet,
@@ -127,6 +135,7 @@ export {
   estimateReleaseVelocity,
   softClampSpeed,
   springStep,
+  clampBoxToRegion,
   type DragSample,
 } from './shared/physics.js';
 export { anchorPixel, planMove, type MovePlan } from './shared/motion.js';

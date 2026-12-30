@@ -86,6 +86,11 @@ body {
   opacity: 1;
 }
 
+#pet-bubble.is-below {
+  bottom: auto;
+  top: var(--bubble-top, 78%);
+}
+
 #pet-bubble .bubble-img {
   display: block;
   max-width: 100%;

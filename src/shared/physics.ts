@@ -158,21 +158,24 @@ export interface ThrowState {
 export interface ThrowSpace {
   /** Per-screen top-left bounds (same order as `areas`). */
   bounds: ThrowBounds[];
-  /** Per-screen work areas (taskbars excluded) — used for bounce & ownership. */
+  /** Per-screen work areas (taskbars/menu bar/Dock excluded) — used for bounce & ownership. */
   areas: Rect[];
-  /** Per-screen full panels (taskbar included) — used for edge-gap detection. */
+  /** Per-screen full panels (taskbar/menu bar included) — used for edge-gap detection. */
   panels: Rect[];
   /** Pet bounding-box width. */
   size: number;
+  /** Transparent strip above the pet hit-box inside the video box (physical px). */
+  topAllow?: number;
 }
 
-/** Bounds for a pet bounding box on one area. `sideAllow` lets the transparent
- *  strips of the video box hang over the edges so the *body* touches them. */
-export const throwBoundsIn = (area: Rect, size: number, sideAllow = 0): ThrowBounds => {
+/** Bounds for a pet bounding box on one area. `sideAllow` and `topAllow` let
+ *  the transparent strips of the video box hang over the edges so the *body*
+ *  touches them accurately. */
+export const throwBoundsIn = (area: Rect, size: number, sideAllow = 0, topAllow = 0): ThrowBounds => {
   const h = (size * 9) / 16;
   return {
     minX: area.x - sideAllow,
-    minY: area.y,
+    minY: area.y - topAllow,
     maxX: rectRight(area) - size + sideAllow,
     maxY: rectBottom(area) - h,
   };
@@ -183,11 +186,13 @@ export const throwSpace = (o: {
   panels?: Rect[];
   size: number;
   sideAllow?: number;
+  topAllow?: number;
 }): ThrowSpace => ({
-  bounds: o.areas.map((a) => throwBoundsIn(a, o.size, o.sideAllow ?? 0)),
+  bounds: o.areas.map((a) => throwBoundsIn(a, o.size, o.sideAllow ?? 0, o.topAllow ?? 0)),
   areas: o.areas,
   panels: o.panels && o.panels.length === o.areas.length ? o.panels : o.areas,
   size: o.size,
+  topAllow: o.topAllow ?? 0,
 });
 
 /** Which screen owns the pet: the one under the body center, else the nearest. */
@@ -236,6 +241,7 @@ export const throwStepRegion = (
   }
 
   const h = (space.size * 9) / 16;
+  const topAllow = space.topAllow ?? 0;
   let bounced = false;
   let hit: ThrowHit | null = null;
   const contacts: ContactEdge[] = [];
@@ -282,7 +288,15 @@ export const throwStepRegion = (
 
   // Vertical: same rule; `ceilingBounce: false` lets the pet fly off the top.
   if (y < b.minY) {
-    if (physics.ceilingBounce && (locked || indexAtPoint(space.panels, cx, pa2.y - 1) < 0)) {
+    const curIdx = pickScreen(cur);
+    const bodyTop = y + topAllow;
+    const hasUpperPanel = indexAtPoint(space.panels, cx, pa2.y - 1) >= 0;
+    const areaAtCenter = indexAtPoint(space.areas, cx, cy);
+    const crossingToUpper =
+      !locked &&
+      hasUpperPanel &&
+      (areaAtCenter >= 0 ? areaAtCenter < curIdx : bodyTop < pa2.y);
+    if (physics.ceilingBounce && !crossingToUpper && (locked || !hasUpperPanel || bodyTop < pa2.y)) {
       record('ceiling', Math.abs(vy));
       y = b.minY;
       const out = resolveContact({ vx, vy }, 'ceiling', physics, dt);
@@ -486,6 +500,93 @@ export const clampPointToRegion = (rects: readonly Rect[], x: number, y: number)
   if (rectAtPoint(rects, x, y)) return { x, y };
   const i = nearestIndex(rects, x, y);
   return i < 0 ? { x, y } : clampPointInRect(rects[i]!, x, y);
+};
+
+/**
+ * Clamp a pet bounding-box top-left `(x, y)` inside the union of `areas`,
+ * respecting the transparent edge allowances (`sideAllow`, `topAllow`) and
+ * allowing seamless crossing where a neighbouring screen panel exists.
+ */
+export const clampBoxToRegion = (o: {
+  areas: readonly Rect[];
+  panels?: readonly Rect[];
+  x: number;
+  y: number;
+  size: number;
+  sideAllow?: number;
+  topAllow?: number;
+  allowCross?: boolean;
+  pointer?: { x: number; y: number };
+}): { x: number; y: number } => {
+  const { areas, size } = o;
+  if (areas.length === 0) return { x: o.x, y: o.y };
+  const panels = o.panels && o.panels.length === areas.length ? o.panels : areas;
+  const sideAllow = o.sideAllow ?? 0;
+  const topAllow = o.topAllow ?? 0;
+  const allowCross = o.allowCross ?? false;
+
+  const h = (size * 9) / 16;
+  let x = o.x;
+  let y = o.y;
+  const cx = x + size / 2;
+  const cy = y + h / 2;
+
+  let area: Rect;
+  let areaIdx: number;
+  if (o.pointer && rectAtPoint(panels, o.pointer.x, o.pointer.y) !== null) {
+    const aIdx = indexAtPoint(areas, o.pointer.x, o.pointer.y);
+    const pIdx = indexAtPoint(panels, o.pointer.x, o.pointer.y);
+    if (aIdx >= 0) {
+      areaIdx = aIdx;
+      area = areas[aIdx]!;
+    } else if (pIdx >= 0) {
+      // Pointer is inside a panel's inset strip (e.g. macOS menu bar/Dock):
+      // keep ownership with that panel's own area instead of snapping to a
+      // neighbouring screen across a narrow menu bar.
+      areaIdx = pIdx;
+      area = areas[pIdx]!;
+    } else {
+      area = resolveRect(areas, o.pointer.x, o.pointer.y) ?? areas[0]!;
+      areaIdx = areas.indexOf(area);
+    }
+  } else {
+    area = resolveRect(areas, cx, cy) ?? areas[0]!;
+    areaIdx = areas.indexOf(area);
+  }
+  const panel = panels[areaIdx] ?? area;
+  const b = throwBoundsIn(area, size, sideAllow, topAllow);
+
+  // Horizontal edges
+  if (x < b.minX) {
+    const hasLeft = indexAtPoint(panels, panel.x - 1, cy) >= 0;
+    if (!allowCross || !hasLeft) x = b.minX;
+  } else if (x > b.maxX) {
+    const hasRight = indexAtPoint(panels, rectRight(panel), cy) >= 0;
+    if (!allowCross || !hasRight) x = b.maxX;
+  }
+
+  const nextCx = x + size / 2;
+
+  // Vertical edges
+  if (y < b.minY) {
+    const hasUpper = indexAtPoint(panels, nextCx, panel.y - 1) >= 0;
+    const areaAtCenter = indexAtPoint(areas, nextCx, cy);
+    const enteringUpper =
+      allowCross &&
+      hasUpper &&
+      ((o.pointer && o.pointer.y < panel.y) || (areaAtCenter >= 0 && areaAtCenter < areaIdx));
+    if (!enteringUpper) y = b.minY;
+  } else if (y > b.maxY) {
+    const hasLower = indexAtPoint(panels, nextCx, rectBottom(panel)) >= 0;
+    const areaAtCenter = indexAtPoint(areas, nextCx, cy);
+    const enteringLower =
+      allowCross &&
+      hasLower &&
+      ((o.pointer && o.pointer.y >= rectBottom(panel)) || (areaAtCenter >= 0 && areaAtCenter > areaIdx));
+    if (!enteringLower) y = b.maxY;
+  }
+
+  return { x, y };
 };
 
 /**

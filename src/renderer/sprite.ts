@@ -28,6 +28,7 @@ import {
   TERMINAL_BUBBLE_DURATION_MS,
 } from '../shared/constants.js';
 import {
+  clampBoxToRegion,
   clampPointToRegion,
   bodyPixelBox,
   collidePet,
@@ -127,6 +128,9 @@ export class PetSprite {
   readonly margin: { t: number; r: number; b: number; l: number };
   readonly hitRect: { x: number; y: number; w: number; h: number };
   readonly sideAllow: number;
+  readonly topAllow: number;
+  logicalSpace: boolean;
+  motionScale: number;
 
   // ── Position & facing (physical px, screen space) ──────────────────────────
   pos: { x: number; y: number } | null = null;
@@ -199,6 +203,7 @@ export class PetSprite {
     anchorY?: number;
   } = { active: false, dragging: false, sx: 0, sy: 0, petX: 0, petY: 0, pressT: 0, moveT: 0, moveX: 0, moveY: 0 };
   private dragTrail: DragSample[] = [];
+  private lastPointer: { x: number; y: number } | null = null;
   private lastPressAt = -Infinity;
   private justDragged = false;
   private menuOpen = false;
@@ -230,6 +235,9 @@ export class PetSprite {
       h: ((hb.y1 - hb.y0) / CANVAS_H) * this.height,
     };
     this.sideAllow = (hb.x0 / CANVAS_W) * this.size;
+    this.topAllow = config.window.topAllow ?? (this.bottomPad + (hb.y0 / CANVAS_H) * this.height);
+    this.logicalSpace = config.logicalSpace === true;
+    this.motionScale = config.motionScale && config.motionScale > 0 ? config.motionScale : 1;
 
     this.root = document.getElementById('pet-root')!;
     this.stage = document.getElementById('pet-stage')!;
@@ -277,9 +285,12 @@ export class PetSprite {
     rootStyle.setProperty('--pet-font', this.config.font.family);
     rootStyle.setProperty('--pet-font-size', `${((this.config.font.size / winW) * 100).toFixed(3)}vw`);
     rootStyle.setProperty('--bubble-max-w', `${((this.config.bubble.maxWidthRatio * this.size) / winW * 100).toFixed(3)}vw`);
-    // Anchor the bubble just above the stage (which sits marginT+bottomPad down).
+    // Anchor the bubble just above the stage (which sits marginT+bottomPad down),
+    // and reserve room below the pet when flipped down near the top edge.
     const bubbleBottom = winH - this.margin.t - this.bottomPad + 8;
     rootStyle.setProperty('--bubble-bottom', `${((bubbleBottom / winH) * 100).toFixed(3)}%`);
+    const bubbleTop = this.margin.t + this.height + this.bottomPad + 8;
+    rootStyle.setProperty('--bubble-top', pct(bubbleTop, winH));
     void dpr;
   }
 
@@ -351,11 +362,24 @@ export class PetSprite {
   /** All movement funnels through here: updates `pos` and moves the window. */
   sendBounds(px: number, py: number): void {
     this.pos = { x: Math.round(px), y: Math.round(py) };
+    this.updateBubblePlacement(this.pos.x, this.pos.y);
     this.emit('move-window', {
       x: Math.round(px - this.margin.l),
       y: Math.round(py - this.margin.t),
     });
     this.markPoseDirty();
+  }
+
+  private updateBubblePlacement(px: number, py: number): void {
+    const areas = this.geometry.areas;
+    const panels = this.geometry.panels.length === areas.length && areas.length > 0 ? this.geometry.panels : areas;
+    const cx = px + this.halfW;
+    const cy = py + this.halfH;
+    const area = resolveRect(areas, cx, cy);
+    const idx = area ? areas.indexOf(area) : -1;
+    const panel = idx >= 0 ? (panels[idx] ?? area!) : this.geometry.hull;
+    const wouldClipTop = py + this.bottomPad - this.margin.t < panel.y;
+    this.bubbleEl.classList.toggle('is-below', wouldClipTop);
   }
 
   /** Initial placement: corner anchor or custom position. */
@@ -401,6 +425,7 @@ export class PetSprite {
         panels: this.geometry.panels,
         size: this.size,
         sideAllow: this.sideAllow,
+        topAllow: this.topAllow,
       });
     }
     return this.space;
@@ -418,18 +443,27 @@ export class PetSprite {
       return;
     }
     // Preserve world position; clamp back onto the visible union if a screen
-    // disappeared from under the pet.
-    const centerOld = { x: this.pos.x + this.halfW, y: this.pos.y + this.halfH };
-    const clamped = clampPointToRegion(geo.areas, centerOld.x, centerOld.y);
-    if (clamped.x !== centerOld.x || clamped.y !== centerOld.y) {
+    // disappeared or the top/bottom inset changed from under the pet.
+    const clamped = clampBoxToRegion({
+      areas: geo.areas,
+      panels: geo.panels,
+      x: this.pos.x,
+      y: this.pos.y,
+      size: this.size,
+      sideAllow: this.sideAllow,
+      topAllow: this.topAllow,
+      allowCross: false,
+    });
+    const boxChanged = clamped.x !== this.pos.x || clamped.y !== this.pos.y;
+    if (boxChanged) {
       this.customPos = {
-        rx: (clamped.x - geo.hull.x) / geo.hull.width,
-        ry: (clamped.y - geo.hull.y) / geo.hull.height,
+        rx: (clamped.x + this.halfW - geo.hull.x) / geo.hull.width,
+        ry: (clamped.y + this.halfH - geo.hull.y) / geo.hull.height,
       };
     } else if (this.customPos) {
       this.customPos = {
-        rx: (centerOld.x - geo.hull.x) / geo.hull.width,
-        ry: (centerOld.y - geo.hull.y) / geo.hull.height,
+        rx: (this.pos.x + this.halfW - geo.hull.x) / geo.hull.width,
+        ry: (this.pos.y + this.halfH - geo.hull.y) / geo.hull.height,
       };
     }
     this.position();
@@ -991,6 +1025,7 @@ export class PetSprite {
     const dir: 1 | -1 = this._facing === 'right' ? 1 : -1;
     const hull = this.geometry.hull;
     const distScale = this.size / 462;
+    const invMotion = this.motionScale > 1 ? 1 / this.motionScale : 1;
     const cx = this.currentCenterX();
     const cy = this.currentCenterY();
     const wanderArea = this.config.physics.confineToScreen ? resolveRect(this.geometry.areas, cx, cy) : null;
@@ -1000,9 +1035,9 @@ export class PetSprite {
       W: hull.width,
       H: hull.height,
       dir,
-      minDist: mp.minDist * distScale,
-      maxDist: mp.maxDist * distScale,
-      margin: mp.margin,
+      minDist: mp.minDist * distScale * invMotion,
+      maxDist: mp.maxDist * distScale * invMotion,
+      margin: mp.margin * invMotion,
       halfW: this.halfW,
       sideAllow: this.sideAllow,
       areas: wanderArea ? [{ x: wanderArea.x - hull.x, y: wanderArea.y - hull.y, width: wanderArea.width, height: wanderArea.height }] : undefined,
@@ -1079,16 +1114,42 @@ export class PetSprite {
         this.dragFollowRef = 0;
         return;
       }
+      const clampedTarget = clampBoxToRegion({
+        areas: this.geometry.areas,
+        panels: this.geometry.panels,
+        x: target.x,
+        y: target.y,
+        size: this.size,
+        sideAllow: this.sideAllow,
+        topAllow: this.topAllow,
+        allowCross: true,
+        pointer: this.lastPointer ?? undefined,
+      });
       const now = performance.now();
       const dt = Math.min((now - last) / 1000, MAX_STEP_DT * 2);
       last = now;
       const vel = this.dragVel;
       let x = this.pos.x;
       let y = this.pos.y;
-      vel.vx = springStep(vel.vx, x, target.x, dt, this.config.physics.throwPower);
-      vel.vy = springStep(vel.vy, y, target.y, dt, this.config.physics.throwPower);
+      vel.vx = springStep(vel.vx, x, clampedTarget.x, dt, this.config.physics.throwPower);
+      vel.vy = springStep(vel.vy, y, clampedTarget.y, dt, this.config.physics.throwPower);
       x += vel.vx * dt;
       y += vel.vy * dt;
+      // Prevent spring overshoot past clamped boundaries so host & renderer stay in sync.
+      if (x <= clampedTarget.x && target.x < clampedTarget.x) {
+        x = clampedTarget.x;
+        if (vel.vx < 0) vel.vx = 0;
+      } else if (x >= clampedTarget.x && target.x > clampedTarget.x) {
+        x = clampedTarget.x;
+        if (vel.vx > 0) vel.vx = 0;
+      }
+      if (y <= clampedTarget.y && target.y < clampedTarget.y) {
+        y = clampedTarget.y;
+        if (vel.vy < 0) vel.vy = 0;
+      } else if (y >= clampedTarget.y && target.y > clampedTarget.y) {
+        y = clampedTarget.y;
+        if (vel.vy > 0) vel.vy = 0;
+      }
       this.sendBounds(x, y);
       this.dragFollowRef = requestAnimationFrame(step);
     };
@@ -1231,11 +1292,27 @@ export class PetSprite {
     this.stopThrow();
     this.stopMove();
     const hull = this.geometry.hull;
-    const c = clampPointToRegion(this.geometry.areas, rx * hull.width + hull.x, ry * hull.height + hull.y);
-    const fx = (c.x - hull.x) / hull.width;
-    const fy = (c.y - hull.y) / hull.height;
-    const px = c.x - this.halfW;
-    const py = c.y - this.halfH;
+    const targetCenter = clampPointToRegion(this.geometry.areas, rx * hull.width + hull.x, ry * hull.height + hull.y);
+    const areas = this.geometry.areas;
+    const panels = this.geometry.panels.length === areas.length && areas.length > 0 ? this.geometry.panels : areas;
+    const area = resolveRect(areas, targetCenter.x, targetCenter.y);
+    const areaIdx = area ? areas.indexOf(area) : -1;
+    const targetArea = area ? [area] : areas;
+    const targetPanel = area ? [panels[areaIdx] ?? area] : panels;
+    const clamped = clampBoxToRegion({
+      areas: targetArea,
+      panels: targetPanel,
+      x: targetCenter.x - this.halfW,
+      y: targetCenter.y - this.halfH,
+      size: this.size,
+      sideAllow: this.sideAllow,
+      topAllow: this.topAllow,
+      allowCross: false,
+    });
+    const px = clamped.x;
+    const py = clamped.y;
+    const fx = (px + this.halfW - hull.x) / hull.width;
+    const fy = (py + this.halfH - hull.y) / hull.height;
     if (mode === 'instant' || (mode === 'line' && duration <= 0)) {
       this.sendBounds(px, py);
       this.customPos = { rx: fx, ry: fy };
@@ -1307,6 +1384,16 @@ export class PetSprite {
     return window.devicePixelRatio || 1;
   }
 
+  /**
+   * Multiplier converting DOM/pointer CSS coordinates into host window/screen
+   * coordinates. On macOS in `logicalSpace`, WKWebView CSS pixels, `e.screenX/Y`,
+   * and `e.clientX/Y` are already in AppKit logical points (1:1 across mixed-DPI
+   * displays), so this returns 1 to avoid scale jumps when crossing monitors.
+   */
+  private coordScale(): number {
+    return this.logicalSpace ? 1 : this.dpr();
+  }
+
   onPointerDown(e: PointerEvent): void {
     if (e.button !== 0) return;
     // Grabbing a frozen pet = user takeover; the host releases the lock.
@@ -1354,7 +1441,7 @@ export class PetSprite {
       this.onPointerUp(e);
       return;
     }
-    const k = this.dpr();
+    const k = this.coordScale();
     const dx = (e.screenX - d.sx) * k;
     const dy = (e.screenY - d.sy) * k;
     if (!d.dragging) {
@@ -1371,6 +1458,7 @@ export class PetSprite {
       this.syncInputBusy();
     }
     const now = performance.now();
+    this.lastPointer = { x: e.screenX * k, y: e.screenY * k };
     this.dragTrail.push({ t: now, x: e.screenX * k, y: e.screenY * k });
     this.dragTrail = trimTrail(this.dragTrail, now);
     this.dragTarget = { x: d.petX + dx, y: d.petY + dy };
@@ -1382,6 +1470,7 @@ export class PetSprite {
     const wasDragging = d.dragging;
     d.active = false;
     d.dragging = false;
+    this.lastPointer = null;
     this.hitEl.classList.remove('dragging');
     this.stopDragFollow();
     this.stage.classList.remove('is-held');
@@ -1415,9 +1504,10 @@ export class PetSprite {
           // back to the average velocity from press to release (same dead zone +
           // soft cap so careful placement still sets the pet down gently).
           const dt = (performance.now() - d.pressT) / 1000;
+          const k = this.coordScale();
           const raw = {
-            vx: ((e.screenX - d.sx) * this.dpr()) / dt,
-            vy: ((e.screenY - d.sy) * this.dpr()) / dt,
+            vx: ((e.screenX - d.sx) * k) / dt,
+            vy: ((e.screenY - d.sy) * k) / dt,
           };
           const rawSpeed = Math.hypot(raw.vx, raw.vy);
           if (dt > 0.02 && rawSpeed > 1) {
@@ -1472,7 +1562,7 @@ export class PetSprite {
   onContextMenu(e: MouseEvent): void {
     e.preventDefault();
     const r = this.hitRect;
-    const k = this.dpr();
+    const k = this.coordScale();
     const px = e.clientX * k - this.margin.l;
     const py = e.clientY * k - this.margin.t;
     const inBody = px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
@@ -1514,7 +1604,7 @@ export class PetSprite {
     for (const el of controls) {
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
-        const k = this.dpr();
+        const k = this.coordScale();
         rects.push({ x: r.x * k, y: r.y * k, width: r.width * k, height: r.height * k });
       }
     }
@@ -1781,6 +1871,13 @@ export class PetSprite {
       case 'geometry':
         this.setGeometry(cmd.geometry, cmd.home);
         return;
+      case 'window-pos':
+        if (!this.dragState.active && !this.throwState && !this.moveRef && !this.posFollowRef) {
+          this.pos = { x: Math.round(cmd.x), y: Math.round(cmd.y) };
+          this.updateBubblePlacement(this.pos.x, this.pos.y);
+          this.markPoseDirty();
+        }
+        return;
       case 'hit':
         this.onDeskHit(cmd.vx, cmd.vy);
         return;
@@ -1823,6 +1920,8 @@ export class PetSprite {
   private applyNewConfig(config: RendererConfig): void {
     Object.assign(this.config as unknown as Record<string, unknown>, config as unknown as Record<string, unknown>);
     this.geometry = config.geometry;
+    this.logicalSpace = config.logicalSpace === true;
+    this.motionScale = config.motionScale && config.motionScale > 0 ? config.motionScale : 1;
     this.space = null;
     this.applyLayout();
     this.renderBubble();

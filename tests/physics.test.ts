@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   bodyPixelBox,
+  clampBoxToRegion,
   collidePet,
   estimateReleaseVelocity,
   isRestingOnContacts,
@@ -10,8 +11,10 @@ import {
   resolveContact,
   softClampSpeed,
   springStep,
+  throwBoundsIn,
   throwFrame,
   throwSpace,
+  throwStepRegion,
   throwVelocity,
   trimTrail,
   type DragSample,
@@ -232,6 +235,215 @@ describe('throwFrame', () => {
       expect(r.x).toBeLessThanOrEqual(1920 - 462 + 1);
       s = { x: r.x, y: r.y, vx: r.vx, vy: r.vy };
     }
+  });
+
+  test('topAllow shifts minY so hit-box top touches area.y accurately', () => {
+    const area: Rect = { x: 0, y: 78, width: 3600, height: 2134 };
+    const b = throwBoundsIn(area, 420, 131.25, 52.5);
+    expect(b.minY).toBeCloseTo(25.5, 5);
+    expect(b.minX).toBeCloseTo(-131.25, 5);
+    expect(b.maxY).toBeCloseTo(2134 + 78 - (420 * 9) / 16, 5);
+  });
+
+  test('ceiling bounce with macOS menu bar inset and topAllow bounces cleanly below menu bar', () => {
+    const size = 420;
+    const topAllow = 52.5;
+    const macSpace = throwSpace({
+      areas: [{ x: 0, y: 78, width: 3600, height: 2134 }],
+      panels: [{ x: 0, y: 0, width: 3600, height: 2338 }],
+      size,
+      sideAllow: 131.25,
+      topAllow,
+    });
+    let s = { x: 1500, y: 300, vx: 0, vy: -2200 };
+    let sawCeiling = false;
+    let minY = Infinity;
+    for (let i = 0; i < 120; i++) {
+      const r = throwFrame(s, 1 / 60, macSpace, physics);
+      minY = Math.min(minY, r.y);
+      if (r.hit?.edge === 'ceiling') {
+        sawCeiling = true;
+        expect(r.y + topAllow).toBeCloseTo(78, 3);
+        expect(r.vy).toBeGreaterThan(0);
+        break;
+      }
+      s = { x: r.x, y: r.y, vx: r.vx, vy: r.vy };
+    }
+    expect(sawCeiling).toBe(true);
+    expect(minY).toBeGreaterThanOrEqual(78 - topAllow - 1);
+  });
+
+  test('side-by-side macOS monitors bounce off each monitor own upper edge', () => {
+    const size = 420;
+    const topAllow = 52.5;
+    // Left monitor: Retina 2x with 78px menu bar; right monitor: 1x 1080p with 24px menu bar at y=100
+    const dualSpace = throwSpace({
+      areas: [
+        { x: 0, y: 78, width: 3600, height: 2134 },
+        { x: 3600, y: 124, width: 1920, height: 1056 },
+      ],
+      panels: [
+        { x: 0, y: 0, width: 3600, height: 2338 },
+        { x: 3600, y: 100, width: 1920, height: 1080 },
+      ],
+      size,
+      sideAllow: 131.25,
+      topAllow,
+    });
+
+    // Throw up on left monitor (single contact step verifies exact contact edge)
+    let sLeft = { x: 1000, y: 200, vx: 0, vy: -2000 };
+    let leftHitY = NaN;
+    for (let i = 0; i < 120; i++) {
+      const r = throwStepRegion(sLeft, 1 / 60, dualSpace, physics);
+      if (r.hit?.edge === 'ceiling') {
+        leftHitY = r.y + topAllow;
+        break;
+      }
+      sLeft = { x: r.x, y: r.y, vx: r.vx, vy: r.vy };
+    }
+    expect(leftHitY).toBeCloseTo(78, 3);
+
+    // Throw up on right monitor
+    let sRight = { x: 4200, y: 250, vx: 0, vy: -2000 };
+    let rightHitY = NaN;
+    for (let i = 0; i < 120; i++) {
+      const r = throwStepRegion(sRight, 1 / 60, dualSpace, physics);
+      if (r.hit?.edge === 'ceiling') {
+        rightHitY = r.y + topAllow;
+        break;
+      }
+      sRight = { x: r.x, y: r.y, vx: r.vx, vy: r.vy };
+    }
+    expect(rightHitY).toBeCloseTo(124, 3);
+  });
+
+  test('vertically stacked monitors allow upward crossing when unconfined and bounce when confined', () => {
+    const size = 420;
+    const topAllow = 52.5;
+    const stacked = throwSpace({
+      areas: [
+        { x: 0, y: 78, width: 3600, height: 2134 },
+        { x: 0, y: -2160, width: 3840, height: 2160 },
+      ],
+      panels: [
+        { x: 0, y: 0, width: 3600, height: 2338 },
+        { x: 0, y: -2160, width: 3840, height: 2160 },
+      ],
+      size,
+      sideAllow: 131.25,
+      topAllow,
+    });
+
+    // Unconfined: flies up onto upper monitor (screen index 1)
+    let sFree = { x: 1500, y: 200, vx: 0, vy: -2600 };
+    let reachedUpper = false;
+    for (let i = 0; i < 120; i++) {
+      const r = throwFrame(sFree, 1 / 60, stacked, physics, -1);
+      if (r.screen === 1) {
+        reachedUpper = true;
+        break;
+      }
+      sFree = { x: r.x, y: r.y, vx: r.vx, vy: r.vy };
+    }
+    expect(reachedUpper).toBe(true);
+
+    // Confined to screen 0: bounces at screen 0 upper edge (y + topAllow === 78)
+    let sLocked = { x: 1500, y: 200, vx: 0, vy: -2600 };
+    let lockedBounced = false;
+    for (let i = 0; i < 120; i++) {
+      const r = throwStepRegion(sLocked, 1 / 60, stacked, physics, 0);
+      if (r.hit?.edge === 'ceiling') {
+        lockedBounced = true;
+        expect(r.y + topAllow).toBeCloseTo(78, 3);
+        break;
+      }
+      sLocked = { x: r.x, y: r.y, vx: r.vx, vy: r.vy };
+    }
+    expect(lockedBounced).toBe(true);
+  });
+});
+
+describe('clampBoxToRegion', () => {
+  const size = 420;
+  const sideAllow = 131.25;
+  const topAllow = 52.5;
+
+  test('clamps box accurately inside macOS visible work area', () => {
+    const areas: Rect[] = [{ x: 0, y: 78, width: 3600, height: 2134 }];
+    const panels: Rect[] = [{ x: 0, y: 0, width: 3600, height: 2338 }];
+    const h = (size * 9) / 16;
+
+    const top = clampBoxToRegion({ areas, panels, x: 1000, y: -300, size, sideAllow, topAllow });
+    expect(top.y + topAllow).toBeCloseTo(78, 5);
+
+    const bottom = clampBoxToRegion({ areas, panels, x: 1000, y: 2300, size, sideAllow, topAllow });
+    expect(bottom.y + h).toBeCloseTo(2212, 5);
+
+    const left = clampBoxToRegion({ areas, panels, x: -500, y: 500, size, sideAllow, topAllow });
+    expect(left.x + sideAllow).toBeCloseTo(0, 5);
+  });
+
+  test('allows seamless horizontal crossing between side-by-side screens', () => {
+    const areas: Rect[] = [
+      { x: 0, y: 78, width: 1800, height: 1000 },
+      { x: 1800, y: 50, width: 1800, height: 1028 },
+    ];
+    const panels: Rect[] = [
+      { x: 0, y: 0, width: 1800, height: 1169 },
+      { x: 1800, y: 0, width: 1800, height: 1169 },
+    ];
+    // Pet straddling seam onto monitor 1 should not snap back to minX
+    const crossing = clampBoxToRegion({
+      areas,
+      panels,
+      x: 1700,
+      y: 300,
+      size,
+      sideAllow,
+      topAllow,
+      allowCross: true,
+      pointer: { x: 1910, y: 420 },
+    });
+    expect(crossing.x).toBe(1700);
+  });
+
+  test('stops below menu bar unless crossing upward into an upper monitor', () => {
+    const areas: Rect[] = [
+      { x: 0, y: 78, width: 1800, height: 1000 },
+      { x: 0, y: -1080, width: 1800, height: 1080 },
+    ];
+    const panels: Rect[] = [
+      { x: 0, y: 0, width: 1800, height: 1169 },
+      { x: 0, y: -1080, width: 1800, height: 1080 },
+    ];
+    // Pointer still on lower monitor near menu bar -> clamps below menu bar
+    const stopped = clampBoxToRegion({
+      areas,
+      panels,
+      x: 600,
+      y: -40,
+      size,
+      sideAllow,
+      topAllow,
+      allowCross: true,
+      pointer: { x: 800, y: 20 },
+    });
+    expect(stopped.y + topAllow).toBeCloseTo(78, 5);
+
+    // Pointer crossed into upper monitor -> allowed to cross into upper area
+    const crossed = clampBoxToRegion({
+      areas,
+      panels,
+      x: 600,
+      y: -300,
+      size,
+      sideAllow,
+      topAllow,
+      allowCross: true,
+      pointer: { x: 800, y: -180 },
+    });
+    expect(crossed.y).toBe(-300);
   });
 });
 

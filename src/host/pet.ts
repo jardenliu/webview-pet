@@ -41,6 +41,7 @@ import {
   buildGeometry,
   computeHome,
   computeWindowMetrics,
+  resolveMonitorsForPlatform,
   type MonitorLike,
   type WindowMetrics,
 } from './geometry.js';
@@ -138,6 +139,10 @@ export class Pet {
   window: PetWindow | null = null;
   /** @internal */
   metrics!: WindowMetrics;
+  /** @internal */
+  logicalSpace = false;
+  /** @internal */
+  displayScale = 1;
 
   private readonly emitter = new EventEmitter();
   private readonly physicsMerged: PhysicsParams;
@@ -186,14 +191,21 @@ export class Pet {
     this.animationFormat = config.animationFormat ?? 'auto';
     this.clickThroughMode = normalizeClickThroughMode(config.clickThrough ?? defaults.clickThrough ?? 'auto');
     this.physicsMerged = { ...DEFAULT_PHYSICS, ...(defaults.physics ?? {}), ...(config.physics ?? {}) };
-    const geometry = buildGeometry(defaults.monitors);
+    const primaryIndex = defaults.primaryIndex ?? 0;
+    const resolved = resolveMonitorsForPlatform(defaults.monitors, this.platform, primaryIndex);
+    const geometry = buildGeometry(resolved.monitors);
+    this.logicalSpace = resolved.logicalSpace;
+    this.displayScale = resolved.displayScale;
     const fontSize = config.font?.size ?? 15;
+    const baseSize = (config.size ?? 462) / this.displayScale;
     this.metrics = computeWindowMetrics({
-      size: config.size ?? 462,
-      fontSize,
+      size: baseSize,
+      fontSize: fontSize / this.displayScale,
       hitBox: config.hitBox,
     });
-    const home = computeHome(config.position, config.size ?? 462, geometry, defaults.primaryIndex ?? 0);
+    const home = computeHome(config.position, baseSize, geometry, primaryIndex, {
+      topAllow: this.metrics.topAllow,
+    });
     const preferredFormat = preferredVideoFormat(this.platform, this.animationFormat);
     const defaultExt = defaultVideoExtension(this.platform, this.animationFormat);
     const availableFiles = listAssetFiles(config.assetsDir);
@@ -210,7 +222,7 @@ export class Pet {
     this.rendererConfig = buildRendererConfig({
       petId: config.id,
       petName: this.name,
-      size: config.size ?? 462,
+      size: baseSize,
       assetsDir: config.assetsDir,
       metrics: this.metrics,
       geometry,
@@ -237,6 +249,8 @@ export class Pet {
       preferredFormat,
       defaultExt,
       assetMap: Object.keys(assetMap).length > 0 ? assetMap : undefined,
+      logicalSpace: this.logicalSpace,
+      motionScale: this.displayScale,
     });
   }
 
@@ -706,16 +720,45 @@ export class Pet {
 
   /** Recompute geometry after monitor topology changed (called by PetApp). */
   /** @internal */
-  refreshGeometry(monitors: MonitorLike[], primaryIndex = 0): void {
-    const geometry = buildGeometry(monitors);
-    const home = computeHome(this.config.position, this.config.size ?? 462, geometry, primaryIndex);
-    this.rendererConfig = { ...this.rendererConfig, geometry, home };
+  applyMonitors(monitors: MonitorLike[], primaryIndex = 0): void {
+    const resolved = resolveMonitorsForPlatform(monitors, this.platform, primaryIndex);
+    const geometry = buildGeometry(resolved.monitors);
+    this.logicalSpace = resolved.logicalSpace;
+    this.displayScale = resolved.displayScale;
+    const baseSize = (this.config.size ?? 462) / this.displayScale;
     this.metrics = computeWindowMetrics({
-      size: this.config.size ?? 462,
-      fontSize: this.rendererConfig.font.size,
+      size: baseSize,
+      fontSize: this.rendererConfig.font.size / this.displayScale,
       hitBox: this.config.hitBox,
     });
+    const home = computeHome(this.config.position, baseSize, geometry, primaryIndex, {
+      topAllow: this.metrics.topAllow,
+    });
+    this.rendererConfig = {
+      ...this.rendererConfig,
+      size: baseSize,
+      geometry,
+      home,
+      window: {
+        width: this.metrics.width,
+        height: this.metrics.height,
+        marginL: this.metrics.marginL,
+        marginT: this.metrics.marginT,
+        marginR: this.metrics.marginR,
+        marginB: this.metrics.marginB,
+        bottomPad: this.metrics.bottomPad,
+        topAllow: this.metrics.topAllow,
+      },
+      logicalSpace: this.logicalSpace,
+      motionScale: this.displayScale,
+    };
     this.window?.updateGeometry(this.rendererConfig, this.metrics, this.window.boxX, this.window.boxY);
+  }
+
+  /** Recompute geometry after monitor topology changed (called by PetApp). */
+  /** @internal */
+  refreshGeometry(monitors: MonitorLike[], primaryIndex = 0): void {
+    this.applyMonitors(monitors, primaryIndex);
   }
 
   /** @internal */

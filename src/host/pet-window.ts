@@ -18,7 +18,14 @@ import {
 import type { ClickThroughMode, HostCommand, RendererConfig } from '../shared/types.js';
 import { createAssetHandler, type AssetContext } from './assets.js';
 import type { WindowMetrics } from './geometry.js';
-import { configureMacOSApplication, configureMacOSWindow } from './macos-window.js';
+import {
+  configureMacOSApplication,
+  configureMacOSWindow,
+  getMacOSCursorPosition,
+  getMacOSWindowPosition,
+  isMacOSLogicalCoordinateAvailable,
+  setMacOSWindowPosition,
+} from './macos-window.js';
 
 export interface PetWindowCallbacks {
   onReady(): void;
@@ -43,6 +50,8 @@ export interface PetWindowOptions {
   macosAccessory?: boolean;
   platform?: string;
   hoverReleaseMs: number;
+  /** Use AppKit logical desktop coordinates on macOS (auto-enabled when native bridge supports it). */
+  useLogicalPos?: boolean;
 }
 
 /** Payload of a moving pet, broadcast for cross-pet collision detection. */
@@ -89,6 +98,10 @@ export class PetWindow {
   winY: number;
   boxX: number;
   boxY: number;
+  private lastRequestedWinX: number;
+  private lastRequestedWinY: number;
+  private macOSUnconstrained = false;
+  private useLogicalPos: boolean;
 
   /** Last flight report (physical px, box top-left + velocity) or null at rest. */
   flight: FlightState | null = null;
@@ -97,12 +110,17 @@ export class PetWindow {
     this.opts = opts;
     this.cb = cb;
     this.config = opts.config;
+    const platform = opts.platform ?? process.platform;
+    this.useLogicalPos =
+      opts.useLogicalPos ??
+      Boolean(opts.config.logicalSpace || (platform === 'darwin' && isMacOSLogicalCoordinateAvailable()));
     this.winX = Math.round(opts.x - opts.metrics.marginL);
     this.winY = Math.round(opts.y - opts.metrics.marginT);
     this.boxX = Math.round(opts.x);
     this.boxY = Math.round(opts.y);
+    this.lastRequestedWinX = this.winX;
+    this.lastRequestedWinY = this.winY;
 
-    const platform = opts.platform ?? process.platform;
     const alwaysOnTop = opts.alwaysOnTop ?? true;
     const visibleOnAllWorkspaces = opts.visibleOnAllWorkspaces ?? true;
     this.clickThrough = normalizeClickThroughMode(opts.clickThrough ?? opts.config.clickThrough);
@@ -113,6 +131,7 @@ export class PetWindow {
       height: Math.round(opts.metrics.height),
       x: this.winX,
       y: this.winY,
+      logical: this.useLogicalPos ? true : undefined,
       transparent: true,
       decorations: false,
       alwaysOnTop,
@@ -157,9 +176,31 @@ export class PetWindow {
     webview.onIpcMessage((message) => this.handleIpc(message));
     win.on('close', (event) => this.cb.onClose(event));
     win.on('move', (e) => {
-      this.winX = e.x;
-      this.winY = e.y;
+      if (this.useLogicalPos) {
+        const actual = getMacOSWindowPosition(this.win.getNativeHandle());
+        if (actual) {
+          this.winX = Math.round(actual.x);
+          this.winY = Math.round(actual.y);
+        } else {
+          const pos = this.win.getPosition(true);
+          this.winX = Math.round(pos.x);
+          this.winY = Math.round(pos.y);
+        }
+      } else {
+        this.winX = e.x;
+        this.winY = e.y;
+      }
       this.syncBoxFromWindow();
+      // If the OS shifted or clamped the window away from what was last requested,
+      // sync the actual box position back to the renderer so coordinates never drift.
+      if (
+        this.ready &&
+        (Math.abs(this.winX - this.lastRequestedWinX) >= 2 || Math.abs(this.winY - this.lastRequestedWinY) >= 2)
+      ) {
+        this.lastRequestedWinX = this.winX;
+        this.lastRequestedWinY = this.winY;
+        this.dispatchNow({ t: 'window-pos', x: this.boxX, y: this.boxY });
+      }
     });
 
     if (opts.taskbarWatchdog && platform === 'win32') this.startTaskbarWatchdog();
@@ -175,13 +216,25 @@ export class PetWindow {
     this.boxY = this.winY + this.opts.metrics.marginT;
   }
 
-  /** Move the window so the pet box top-left lands on the given physical px. */
+  private setNativePosition(x: number, y: number): void {
+    if (this.useLogicalPos) {
+      const ok = setMacOSWindowPosition(this.win.getNativeHandle(), x, y);
+      if (ok) return;
+      this.win.setPosition(x, y, true);
+      return;
+    }
+    this.win.setPosition(x, y, false);
+  }
+
+  /** Move the window so the pet box top-left lands on the given coordinates. */
   moveBoxTo(x: number, y: number): void {
     this.boxX = Math.round(x);
     this.boxY = Math.round(y);
     this.winX = this.boxX - this.opts.metrics.marginL;
     this.winY = this.boxY - this.opts.metrics.marginT;
-    this.win.setPosition(this.winX, this.winY, false);
+    this.lastRequestedWinX = this.winX;
+    this.lastRequestedWinY = this.winY;
+    this.setNativePosition(this.winX, this.winY);
   }
 
   // ── Command dispatch ───────────────────────────────────────────────────────
@@ -228,14 +281,16 @@ export class PetWindow {
         this.cb.onReady();
         return;
       case 'move-window': {
-        const x = Number(payload.x);
-        const y = Number(payload.y);
+        const x = Math.round(Number(payload.x));
+        const y = Math.round(Number(payload.y));
         if (Number.isFinite(x) && Number.isFinite(y)) {
           this.boxX = x + this.opts.metrics.marginL;
           this.boxY = y + this.opts.metrics.marginT;
           this.winX = x;
           this.winY = y;
-          this.win.setPosition(x, y, false);
+          this.lastRequestedWinX = x;
+          this.lastRequestedWinY = y;
+          this.setNativePosition(x, y);
         }
         return;
       }
@@ -330,13 +385,29 @@ export class PetWindow {
     return this.clickThrough;
   }
 
-  private cursorInHit(): boolean {
-    let cursor: { x: number; y: number };
-    try {
-      cursor = this.win.getCursorPosition(false);
-    } catch {
-      return false;
+  private getCursorPosition(): { x: number; y: number } | null {
+    if (this.useLogicalPos) {
+      const macCursor = getMacOSCursorPosition();
+      if (macCursor) return macCursor;
+      try {
+        const raw = this.win.getCursorPosition(false);
+        const primaryScale = this.win.getPrimaryMonitor()?.scaleFactor || 1;
+        if (primaryScale > 0) return { x: raw.x / primaryScale, y: raw.y / primaryScale };
+      } catch {
+        return null;
+      }
+      return null;
     }
+    try {
+      return this.win.getCursorPosition(false);
+    } catch {
+      return null;
+    }
+  }
+
+  private cursorInHit(): boolean {
+    const cursor = this.getCursorPosition();
+    if (!cursor) return false;
     const relX = cursor.x - this.winX;
     const relY = cursor.y - this.winY;
     const r = this.opts.metrics.hitRect;
@@ -456,12 +527,36 @@ export class PetWindow {
     });
     const level = alwaysOnTop ? MACOS_PET_WINDOW_LEVEL : -1;
     const handle = this.win.getNativeHandle();
-    const ok = configureMacOSWindow(handle, { collectionBehavior, level, orderFront });
-    if (!ok && handle === 0n) {
+    const needReposition = !this.macOSUnconstrained;
+    const ok = configureMacOSWindow(handle, {
+      collectionBehavior,
+      level,
+      orderFront,
+      unconstrainedFrame: true,
+    });
+    if (ok) {
+      if (needReposition) {
+        this.macOSUnconstrained = true;
+        this.lastRequestedWinX = this.winX;
+        this.lastRequestedWinY = this.winY;
+        this.setNativePosition(this.winX, this.winY);
+      }
+    } else if (handle === 0n) {
       const retry = setTimeout(() => {
         if (this.disposed || this.hidden) return;
         try {
-          configureMacOSWindow(this.win.getNativeHandle(), { collectionBehavior, level, orderFront });
+          const retried = configureMacOSWindow(this.win.getNativeHandle(), {
+            collectionBehavior,
+            level,
+            orderFront,
+            unconstrainedFrame: true,
+          });
+          if (retried && !this.macOSUnconstrained) {
+            this.macOSUnconstrained = true;
+            this.lastRequestedWinX = this.winX;
+            this.lastRequestedWinY = this.winY;
+            this.setNativePosition(this.winX, this.winY);
+          }
         } catch {
           /* disposed */
         }
@@ -482,7 +577,8 @@ export class PetWindow {
     this.config = config;
     (this.opts as { config: RendererConfig }).config = config;
     (this.opts as { metrics: WindowMetrics }).metrics = metrics;
-    this.win.setSize(Math.round(metrics.width), Math.round(metrics.height), false);
+    this.useLogicalPos = Boolean(config.logicalSpace || (this.platform === 'darwin' && isMacOSLogicalCoordinateAvailable()));
+    this.win.setSize(Math.round(metrics.width), Math.round(metrics.height), this.useLogicalPos);
     this.moveBoxTo(x, y);
     this.send({ t: 'geometry', geometry: config.geometry, home: config.home });
     this.send({ t: 'set-config', config });
@@ -498,6 +594,9 @@ export class PetWindow {
       }
       if (this.platform === 'darwin') {
         this.applyMacOSWindowBehavior(true);
+        if (this.useLogicalPos) {
+          this.setNativePosition(this.winX, this.winY);
+        }
       }
       this.applyClickThroughPolicy();
     } catch {

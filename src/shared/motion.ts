@@ -73,11 +73,14 @@ export const anchorPixel = (o: {
   W: number;
   H: number;
   area?: Rect;
+  /** Transparent strip above the pet hit-box so the body aligns to `a.y + marginY`. */
+  topAllow?: number;
 }): { x: number; y: number } => {
   const height = (o.size * 9) / 16;
   const a = o.area ?? { x: 0, y: 0, width: o.W, height: o.H };
+  const topAllow = o.topAllow ?? 0;
   const left = a.x + o.marginX;
-  const top = a.y + o.marginY;
+  const top = a.y - topAllow + o.marginY;
   const right = rectRight(a) - o.size - o.marginX;
   const bottom = rectBottom(a) - height - o.marginY;
   switch (o.corner) {
