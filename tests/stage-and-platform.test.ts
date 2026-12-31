@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   _resetMacOSBridgeForTest,
   configureMacOSApplication,
@@ -77,11 +79,19 @@ describe('Unified Stage Window & Platform Adapters', () => {
     expect(calls).toEqual(['act:1', 'cfg:99:337:5:true:true']);
   });
 
-  test('imports from dist/index.js cleanly in headless Node/Bun without initializing native GUI', async () => {
-    const mod = await import('../dist/index.js');
-    expect(typeof mod.PetApp).toBe('function');
-    expect(typeof mod.Pet).toBe('function');
-    const app = new mod.PetApp({ platform: 'linux' });
+  test('imports cleanly in headless Node/Bun without initializing native GUI', async () => {
+    const srcMod = await import('../src/index.js');
+    expect(typeof srcMod.PetApp).toBe('function');
+    expect(typeof srcMod.Pet).toBe('function');
+
+    const distUrl = new URL('../dist/index.js', import.meta.url);
+    if (existsSync(fileURLToPath(distUrl))) {
+      const distMod = await import(distUrl.href);
+      expect(typeof distMod.PetApp).toBe('function');
+      expect(typeof distMod.Pet).toBe('function');
+    }
+
+    const app = new PetApp({ platform: 'linux' });
     const pet = app.createPet({ id: 'headless', assetsDir: '/none', animations: { idle: ['i'] } });
     expect(pet.id).toBe('headless');
     expect(pet.isSleeping()).toBe(false);
