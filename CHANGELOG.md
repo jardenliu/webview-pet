@@ -2,6 +2,32 @@
 
 本文件记录 `webview-pet` 各版本的重要变更。
 
+## [0.4.0] - 2026-12-31
+
+全量彻底重构版本（100% 保持 `PetApp` / `Pet` 公开调用方法、构造参数、配置类型与事件契约不变，继续零 Electron、零新增运行时依赖）：
+
+### 架构重构 (Refactored)
+
+- **宿主单一权威领域引擎（零 DOM、零原生 GUI 依赖）**
+  - 新增 `src/core/` 纯逻辑领域引擎（`PetEngine`、`World`、几何/物理/抽签/菜单树/媒体解析），将全部状态机（随机动画链、三段式睡觉、占用锁、状态联动与终态气泡优先级、气泡过期、拖拽/弹弓/抛掷物理、多宠动量守恒碰撞、动态缩放锚点、显示器拓扑）收归宿主单一状态源，彻底消除原宿主/渲染双脑状态镜像与异步 IPC 竞态；
+  - `new PetApp()` 与 `createPet()` 构造阶段不再初始化原生 GUI，无头 Linux CI 与单测零 GTK 初始化；
+  - `isSleeping()`、`isLocked()`、`getPose()`、`getSize()` 等同步查询实时精确，`getPet()` / `getPets()` 在 `start()` 前后行为一致。
+- **统一舞台窗口与精简平台适配层**
+  - 以按屏统一透明置顶舞台窗口（`src/host/stage-window.ts`）替代原一宠一巨型透明窗口，拖拽/抛掷/漫游在舞台内丝滑移动，气泡与多级右键菜单在全视口自由浮动，消除边角裁切与堆叠；多宠同屏共享单一 WebView 实例；
+  - 精确紧致 `hitBox` 驱动的点击穿透控制器（`src/host/platform/click-through.ts`），新增 28px 靠近预激活区与 4ms 快速轮询；`clickThrough: false` 或无全局光标查询的 Linux Wayland 环境自动降级为紧贴宠物的紧凑小窗，不锁死桌面点击；
+  - 精简 macOS 原生窗口桥接（`src/host/platform/macos.ts`）：支持 Accessory、跨桌面 Spaces、覆盖原生全屏、混合 DPI 逻辑屏坐标与菜单栏/Dock 边距，并修复失焦状态下首次点击/右键直接拖拽（注入 `acceptsFirstMouse: YES` 与 `sendEvent:` 首击激活钩子）及 WKWebView 首帧 `buttons === 0` 误中断问题；
+  - 抛掷弹跳身形朝向完整跟随 2D 运动轨迹（`throwVisualPose` + `.pet-stage` 屏幕坐标系旋转，与 `<video>` 左右镜像解耦），撞墙瞬间翻转朝向、斜向下俯冲前倾至 ±128°、竖直轻放保持直立、静止平滑回正；
+  - 重构自定义协议资产服务（`src/host/assets.ts`）：废除 HTML 正则注入，改为 `ready` 后类型化 IPC 同步与 `fs.open` 分段读取 HTTP `Range`（206/416）。
+- **极简声明式渲染层**
+  - 移除旧 2653 行 `sprite.ts`，重构为无业务逻辑副本的声明式渲染与输入层（`stage-view.ts`、`video-player.ts`、`bubble-view.ts`、`menu-view.ts`），打包后 `dist/renderer/renderer.js` 从 117 KB 缩减至 39 KB。
+
+### 修复 (Fixed)
+
+- `setStatus(level)` 越界时按文档契约自动钳制到 `events.status` 最后一档；
+- `TrayOptions.items` 真正渲染到系统托盘菜单并转发点击事件；
+- 窗口 `close` 事件调用 `preventDefault()` 时真正阻止关闭宠物与退出应用；
+- 全量重构测试套件（8 个测试文件、49 个用例、475 个断言，零 DOM、无头 CI 安全）。
+
 ## [0.3.0] - 2026-12-31
 
 自 `0.2.0` 以来累计的新增功能、行为优化与问题修复：
