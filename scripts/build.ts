@@ -1,6 +1,6 @@
 /**
- * Build script: bundle the renderer, compile the host library to
- * dist/, and copy the static renderer assets.
+ * Build script: bundle the declarative renderer, compile the host library to
+ * dist/, and copy static renderer assets (stage.html, stage.css, click.wav).
  *
  * Usage: bun run scripts/build.ts
  */
@@ -28,15 +28,12 @@ if (!result.success) {
   for (const log of result.logs) console.error(log);
   process.exit(1);
 }
-// bun names the bundle after the entry; publish it as renderer.js
 await rename(join(dist, 'renderer/main.js'), join(dist, 'renderer/renderer.js'));
 
 console.log('[build] copying renderer assets');
-for (const file of ['index.html', 'styles.css']) {
+for (const file of ['stage.html', 'stage.css']) {
   await cp(join(root, 'src/renderer', file), join(dist, 'renderer', file));
 }
-await cp(join(root, 'src/renderer/assets'), join(dist, 'renderer/assets'), { recursive: true });
-// click sound is served at sound/click.wav
 await mkdir(join(dist, 'renderer/sound'), { recursive: true });
 await cp(join(root, 'src/renderer/assets/click.wav'), join(dist, 'renderer/sound/click.wav'));
 

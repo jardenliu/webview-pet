@@ -1,105 +1,27 @@
 /**
- * PetApp — application-level runtime: the native event loop, pet windows,
- * tray, display watching and the multi-pet collision broker.
+ * PetApp — application-level runtime managing the native event loop, unified
+ * overlay stage windows (with compact fallback), system tray, notifications,
+ * display topology watching, and multi-pet simulation loop.
  */
-import type {
-  Application as NativeApplication,
-  Notification as NativeNotification,
-  TrayIcon,
-  BrowserWindow as NativeBrowserWindow,
-} from '@webviewjs/webview';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
-import { normalizeClickThroughMode } from '../shared/click-through.js';
-import { bodyPixelBox, collidePet, rectsOverlap } from '../shared/physics.js';
-import type { ClickThroughMode, MenuItemSpec, PetConfig, PhysicsParams, Rect, ScreenWorkArea, ThrowSensitivity } from '../shared/types.js';
-import {
-  applyScreenWorkAreaToMonitors,
-  buildRendererConfig,
-  computeWindowMetrics,
-  resolveMonitorsForPlatform,
-  type MonitorLike,
-} from './geometry.js';
-import { configureMacOSApplication, initMacOSWindowBridge } from './macos-window.js';
+import { readFileSync } from 'node:fs';
+import { SIM_TICK_MS } from '../core/constants.js';
+import type { PetEngineDefaults } from '../core/pet-engine.js';
+import { World } from '../core/world.js';
+import type {
+  ClickThroughMode,
+  MenuItemSpec,
+  MonitorLike,
+  PetAppOptions,
+  PetConfig,
+  PhysicsParams,
+  ScreenWorkArea,
+  ThrowSensitivity,
+  TrayOptions,
+} from '../types.js';
 import { Pet } from './pet.js';
-import { PetWindow, type FlightState } from './pet-window.js';
-import type { AssetContext } from './assets.js';
 
-type NativeWebviewModule = {
-  Application: typeof NativeApplication;
-  Notification: typeof NativeNotification;
-};
-
-let cachedNativeWebview: NativeWebviewModule | null = null;
-
-function getNativeWebview(): NativeWebviewModule {
-  if (!cachedNativeWebview) {
-    const req = createRequire(import.meta.url);
-    cachedNativeWebview = req('@webviewjs/webview') as NativeWebviewModule;
-  }
-  return cachedNativeWebview;
-}
-
-export interface TrayOptions {
-  /** Path to a PNG/ICO icon file, or raw image bytes. */
-  icon: string | Buffer;
-  tooltip?: string;
-  /** Extra tray-menu items (a Quit item is appended automatically). */
-  items?: Array<{ id: string; label: string }>;
-  /** Hide the default Quit item. */
-  hideQuit?: boolean;
-}
-
-export interface PetAppOptions {
-  /** Global default physics, overridable per pet. */
-  physics?: Partial<PhysicsParams>;
-  /**
-   * Allow throwing pets across monitor boundaries. When `false`, thrown pets
-   * bounce off the edges of the monitor they were thrown from. Default `true`.
-   */
-  throwAcrossScreens?: boolean;
-  /**
-   * Default drag-to-throw sensitivity for all pets: positive number (default `1`),
-   * `false` / `0` to disable drag-to-throw. Overridable per pet.
-   */
-  throwSensitivity?: ThrowSensitivity;
-  /** Default context-menu items for all pets (empty by default, overridable per pet via `PetConfig.menu`). */
-  menu?: MenuItemSpec[];
-  /** System-tray icon and menu. Omit for no tray. */
-  tray?: TrayOptions;
-  /** Re-assert skip-taskbar periodically (Windows explorer rebuild workaround). Default true. */
-  taskbarWatchdog?: boolean;
-  /**
-   * Periodically re-assert always-on-top so pets stay above other windows.
-   * `true` uses `TOPMOST_WATCHDOG_MS` (10 000 ms), a positive number sets a custom
-   * interval in ms, `false` disables it. Default `true` on macOS and Windows, `false` on Linux.
-   */
-  topmostWatchdog?: boolean | number;
-  /** Keep pet windows always on top of other windows. Default true. */
-  alwaysOnTop?: boolean;
-  /**
-   * Default click-through policy for all pets: `'auto'` (default, transparent areas
-   * pass through, body captures clicks), `true` (entire window passes clicks through),
-   * or `false` (no click-through, window always receives mouse events directly).
-   */
-  clickThrough?: ClickThroughMode;
-  /** Show pet windows across all virtual desktops / Spaces. Default true. */
-  visibleOnAllWorkspaces?: boolean;
-  /** Float pet windows above native fullscreen apps (macOS). Default true. */
-  showInFullscreen?: boolean;
-  /**
-   * On macOS, run with `NSApplicationActivationPolicyAccessory` (no Dock icon,
-   * required for floating above native fullscreen apps). Default true.
-   */
-  macosAccessory?: boolean;
-  /** Open the webview devtools for every pet window. */
-  devtools?: boolean;
-  /** Keep the app running after all pet windows are closed. Default false. */
-  keepAliveAfterClose?: boolean;
-  /** Host platform identifier override (defaults to `process.platform`). */
-  platform?: string;
-}
+export type { PetAppOptions, TrayOptions };
 
 export interface PetAppEventMap {
   ready: [];
@@ -107,31 +29,68 @@ export interface PetAppEventMap {
   'pet-added': [Pet];
   'pet-removed': [Pet];
 }
+import { normalizeClickThroughMode } from './platform/click-through.js';
+import { getMacOSScreenGeometries, initMacOSBridge } from './platform/macos.js';
+import type {
+  NativeAppHandle,
+  NativeRuntimeLoader,
+  NativeTrayHandle,
+  NativeTrayMenuItem,
+} from './platform/types.js';
+import { defaultRuntimeLoader } from './platform/webview-native.js';
+import { StageManager } from './stage-window.js';
+
+export interface PetAppInternalOptions extends PetAppOptions {
+  /** @internal Injectable native runtime loader for headless testing. */
+  runtimeLoader?: NativeRuntimeLoader;
+  /** @internal Initial monitor override (useful in headless tests). */
+  monitors?: MonitorLike[];
+  /** @internal Initial primary monitor index override. */
+  primaryIndex?: number;
+}
 
 type Listener = (...args: unknown[]) => void;
 
 export class PetApp {
-  private readonly app: NativeApplication;
-  private readonly options: PetAppOptions;
+  private readonly options: PetAppInternalOptions;
+  private readonly runtimeLoader: NativeRuntimeLoader;
   private readonly emitter = new EventEmitter();
+  private readonly world: World;
+  private readonly stageManager: StageManager;
   private readonly pets = new Map<string, Pet>();
-  private readonly pendingPets: Pet[] = [];
-  private tray: TrayIcon | null = null;
+
+  private nativeApp: NativeAppHandle | null = null;
+  private tray: NativeTrayHandle | null = null;
   private started = false;
   private disposed = false;
+  private simTimer: ReturnType<typeof setInterval> | null = null;
   private monitorTimer: ReturnType<typeof setInterval> | null = null;
+  private lastSimAt = 0;
   private monitorsKey = '';
-  private monitorsCache: MonitorLike[] | null = null;
-  private primaryIndexCache = 0;
-  private utilityWindow: NativeBrowserWindow | null = null;
-  private collisionCooldown = new Map<string, number>();
 
-  constructor(options: PetAppOptions = {}) {
+  constructor(options: PetAppInternalOptions = {}) {
     this.options = options;
-    const { Application: NativeApplicationCtor } = getNativeWebview();
-    this.app = new NativeApplicationCtor();
-    this.app.on('custom-menu-click', (e) => this.handleTrayMenu(e.customMenuEvent?.id ?? ''));
-    this.app.on('application-close-requested', () => this.quit());
+    this.runtimeLoader = options.runtimeLoader ?? defaultRuntimeLoader;
+    const platform = options.platform ?? process.platform;
+    this.world = new World({
+      monitors: options.monitors,
+      primaryIndex: options.primaryIndex ?? 0,
+      platform,
+    });
+    this.stageManager = new StageManager(this.world, {
+      platform,
+      devtools: options.devtools ?? false,
+      taskbarWatchdog: options.taskbarWatchdog ?? true,
+      topmostWatchdog: options.topmostWatchdog ?? (platform === 'darwin' || platform === 'win32'),
+      alwaysOnTop: options.alwaysOnTop ?? true,
+      clickThrough: normalizeClickThroughMode(options.clickThrough),
+      visibleOnAllWorkspaces: options.visibleOnAllWorkspaces ?? true,
+      showInFullscreen: options.showInFullscreen ?? true,
+      macosAccessory: options.macosAccessory ?? true,
+      keepAliveAfterClose: options.keepAliveAfterClose ?? false,
+      onPetCloseRequested: (petId) => this.handlePetCloseRequest(petId),
+      onAllWindowsClosed: () => this.quit(),
+    });
   }
 
   // ── Events ─────────────────────────────────────────────────────────────────
@@ -153,309 +112,289 @@ export class PetApp {
 
   // ── Pets ───────────────────────────────────────────────────────────────────
 
-  /**
-   * Create a pet. Safe to call before or after `start()`; windows are created
-   * once the app is running.
-   *
-   * ```ts
-   * const pet = app.createPet({
-   *   id: 'whale',
-   *   name: '小鲸',
-   *   assetsDir: './assets/animation',
-   *   animations: { idle: ['待机'], clicks: ['点击回应'] },
-   *   position: { corner: 'bottom-right', marginX: 24, marginY: 24 },
-   *   clickSound: true,
-   * });
-   * ```
-   */
+  /** Create a pet. Safe to call before or after `start()`. */
   createPet(config: PetConfig): Pet {
-    if (this.pets.has(config.id) || this.pendingPets.some((p) => p.id === config.id)) {
+    if (this.disposed) {
+      throw new Error('webview-pet: PetApp has already been disposed');
+    }
+    if (this.pets.has(config.id)) {
       throw new Error(`webview-pet: duplicate pet id "${config.id}"`);
     }
-    const monitors = this.getMonitors();
-    const pet = new Pet(config, {
+    const defaults: PetEngineDefaults = {
       physics: this.options.physics,
-      monitors,
-      primaryIndex: this.primaryIndexCache,
-      platform: this.options.platform,
-      clickThrough: this.options.clickThrough,
       throwAcrossScreens: this.options.throwAcrossScreens,
       throwSensitivity: this.options.throwSensitivity,
+      clickThrough: this.options.clickThrough,
       menu: this.options.menu,
+      alwaysOnTop: this.options.alwaysOnTop ?? true,
+      visibleOnAllWorkspaces: this.options.visibleOnAllWorkspaces ?? true,
+      showInFullscreen: this.options.showInFullscreen ?? true,
+      platform: this.options.platform,
+    };
+    const engine = this.world.addPet(config, defaults);
+    const pet = new Pet(engine, this.world, (disposedPet) => {
+      this.handlePetDisposed(disposedPet);
     });
+    this.pets.set(pet.id, pet);
+
     if (this.started) {
-      this.attachPet(pet);
-    } else {
-      this.pendingPets.push(pet);
+      const ctx = this.world.getContext();
+      engine.activate(ctx.geometry, ctx.primaryIndex, ctx);
+      this.stageManager.registerPet(engine);
+      this.refreshTray();
     }
+
     this.emitter.emit('pet-added', pet);
     return pet;
   }
 
-  /** Get a pet by id. */
+  /** Get a pet by id (works both before and after `start()`). */
   getPet(id: string): Pet | undefined {
     return this.pets.get(id);
   }
 
-  /** All pets currently alive. */
+  /** All pets currently alive (in creation order). */
   getPets(): Pet[] {
     return [...this.pets.values()];
   }
 
-  /** Remove a pet and destroy its window. */
+  /** Remove a pet and release its resources. */
   removePet(id: string): void {
-    const pet = this.pets.get(id) ?? this.pendingPets.find((p) => p.id === id);
+    const pet = this.pets.get(id);
     if (!pet) return;
-    const i = this.pendingPets.indexOf(pet);
-    if (i >= 0) this.pendingPets.splice(i, 1);
     this.pets.delete(id);
-    pet.dispose();
+    this.stageManager.unregisterPet(id);
+    this.world.removePet(id);
     this.emitter.emit('pet-removed', pet);
     this.refreshTray();
-  }
-
-  private attachPet(pet: Pet): void {
-    const metrics = pet.metricsForWindow;
-    const cfg = pet.renderer;
-    const assets: AssetContext = {
-      assetsDir: pet.config.assetsDir,
-      fontFile: cfg.font.file,
-      config: () => pet.renderer,
-      platform: this.options.platform,
-      animationFormat: pet.config.animationFormat ?? 'auto',
-    };
-    const platform = this.options.platform ?? process.platform;
-    const alwaysOnTop = pet.config.alwaysOnTop ?? this.options.alwaysOnTop ?? true;
-    const clickThrough = normalizeClickThroughMode(pet.getClickThrough() ?? this.options.clickThrough ?? 'auto');
-    const visibleOnAllWorkspaces = pet.config.visibleOnAllWorkspaces ?? this.options.visibleOnAllWorkspaces ?? true;
-    const showInFullscreen = pet.config.showInFullscreen ?? this.options.showInFullscreen ?? true;
-    const topmostWatchdog =
-      pet.config.topmostWatchdog ?? this.options.topmostWatchdog ?? (platform === 'darwin' || platform === 'win32');
-    const win = new PetWindow(
-      this.app,
-      {
-        config: cfg,
-        metrics,
-        assets,
-        title: pet.name,
-        x: pet.home.x,
-        y: pet.home.y,
-        devtools: this.options.devtools ?? false,
-        taskbarWatchdog: this.options.taskbarWatchdog ?? true,
-        topmostWatchdog,
-        alwaysOnTop,
-        clickThrough,
-        visibleOnAllWorkspaces,
-        showInFullscreen,
-        macosAccessory: this.options.macosAccessory ?? true,
-        platform,
-        hoverReleaseMs: pet.config.hoverReleaseMs ?? 400,
-      },
-      {
-        onReady: (workArea) => {
-          if (workArea) this.applyScreenWorkArea(pet, workArea);
-          pet.handleRendererEvent('ready', {});
-        },
-        onEvent: (type, payload) => this.handlePetEvent(pet, type, payload),
-        onClose: (event) => {
-          pet.handleClose(event);
-          this.pets.delete(pet.id);
-          if (!this.options.keepAliveAfterClose && this.pets.size === 0 && this.pendingPets.length === 0) {
-            this.quit();
-          }
-          this.refreshTray();
-        },
-      },
-    );
-    pet.window = win;
-    this.pets.set(pet.id, pet);
-    pet.flushPendingCommands();
-  }
-
-  /**
-   * On Windows/Linux, `getAvailableMonitors()` reports full monitor bounds without
-   * subtracting the taskbar. When the renderer reports `window.screen.avail*`,
-   * attach those work-area insets to the matching monitor so corner placement,
-   * physics bounds, and context menus stay inside the visible work area.
-   */
-  private applyScreenWorkArea(pet: Pet, workArea: ScreenWorkArea): void {
-    const monitors = applyScreenWorkAreaToMonitors(this.getMonitors(), workArea, this.primaryIndexCache);
-    if (!monitors) return;
-    this.monitorsCache = monitors;
-
-    const wasAtHome =
-      !pet.customPositioned &&
-      pet.config.position?.x === undefined &&
-      pet.config.position?.y === undefined;
-    const oldHome = { ...pet.home };
-    const oldBoxX = pet.window?.boxX;
-    const oldBoxY = pet.window?.boxY;
-    const stillAtOldHome =
-      oldBoxX !== undefined &&
-      oldBoxY !== undefined &&
-      Math.abs(oldBoxX - oldHome.x) <= 4 &&
-      Math.abs(oldBoxY - oldHome.y) <= 4;
-
-    pet.applyMonitors(monitors, this.primaryIndexCache);
-    if (wasAtHome && stillAtOldHome) {
-      pet.window?.moveBoxTo(pet.home.x, pet.home.y);
-      pet.goHome();
+    if (this.started && !this.options.keepAliveAfterClose && this.pets.size === 0) {
+      this.quit();
     }
-  }
-
-  private handlePetEvent(pet: Pet, type: string, payload: Record<string, unknown>): void {
-    if (type === 'flight') {
-      this.brokerCollisions(pet);
-    }
-    pet.handleRendererEvent(type, payload);
-  }
-
-  // ── Multi-pet collision broker ─────────────────────────────────────────────
-
-  private brokerCollisions(mover: Pet): void {
-    const physics = { petCollision: mover.config.physics?.petCollision ?? this.options.physics?.petCollision ?? true };
-    if (!physics.petCollision) return;
-    const a = this.bodyOf(mover);
-    if (!a) return;
-    const now = Date.now();
-    for (const other of this.pets.values()) {
-      if (other === mover) continue;
-      const b = this.bodyOf(other);
-      if (!b) continue;
-      const boxA = bodyPixelBox({
-        x: a.x,
-        y: a.y,
-        size: a.size,
-        bottomPad: mover.metrics.bottomPad,
-        hitBox: mover.renderer.hitBox,
-      });
-      const boxB = bodyPixelBox({
-        x: b.x,
-        y: b.y,
-        size: b.size,
-        bottomPad: other.metrics.bottomPad,
-        hitBox: other.renderer.hitBox,
-      });
-      if (!rectsOverlap(boxA, boxB)) continue;
-      const key = [mover.id, other.id].sort().join('|');
-      const last = this.collisionCooldown.get(key) ?? 0;
-      if (now - last < 500) continue;
-      const hit = collidePet(
-        { x: a.x, y: a.y, vx: a.vx, vy: a.vy, size: a.size },
-        { x: b.x, y: b.y, vx: b.vx, vy: b.vy, size: b.size },
-      );
-      if (!hit) continue;
-      this.collisionCooldown.set(key, now);
-      mover.send({ t: 'hit', vx: hit.fvx, vy: hit.fvy });
-      other.send({ t: 'hit', vx: hit.hvx, vy: hit.hvy });
-    }
-  }
-
-  private bodyOf(pet: Pet): FlightState | null {
-    const win = pet.window;
-    if (!win) return null;
-    const size = pet.renderer.size;
-    if (win.flight) return win.flight;
-    return { x: win.boxX, y: win.boxY, vx: 0, vy: 0, size };
   }
 
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 
-  /** Start the runtime: create all queued pet windows and the tray. */
+  /** Start the runtime: initialize native loop, monitor geometry, stage windows, tray, and simulation tick. */
   async start(): Promise<void> {
-    if (this.started) return;
+    if (this.started || this.disposed) return;
     this.started = true;
-    const platform = this.options.platform ?? process.platform;
+    const platform = this.world.getPlatform();
+
     if (platform === 'darwin') {
-      await initMacOSWindowBridge();
+      await initMacOSBridge();
     }
-    await this.app.whenReady({ autoRun: true });
+
+    const app = this.runtimeLoader.createApplication();
+    this.nativeApp = app;
+    this.stageManager.configureApp(app);
+
+    app.on('custom-menu-click', (raw) => {
+      const payload = raw as { customMenuEvent?: { id?: string } };
+      this.handleTrayMenu(payload?.customMenuEvent?.id ?? '');
+    });
+    app.on('application-close-requested', () => this.quit());
+
+    await app.whenReady({ autoRun: true });
+
     if (platform === 'darwin' && (this.options.macosAccessory ?? true)) {
+      const { configureMacOSApplication } = await import('./platform/macos.js');
       configureMacOSApplication({ accessory: true });
     }
-    this.monitorsCache = null;
-    const monitors = this.getMonitors();
-    for (const pet of this.pendingPets.splice(0)) {
-      pet.applyMonitors(monitors, this.primaryIndexCache);
-      this.attachPet(pet);
+
+    if (platform === 'darwin' || (!this.options.monitors && this.pets.size === 0)) {
+      this.refreshMonitors();
     }
+
+    const ctx = this.world.getContext();
+    for (const pet of this.pets.values()) {
+      pet.engine.activate(ctx.geometry, ctx.primaryIndex, ctx);
+      this.stageManager.registerPet(pet.engine);
+    }
+
+    if (!this.options.monitors && platform !== 'darwin' && this.pets.size > 0) {
+      this.refreshMonitors();
+    }
+    this.monitorsKey = this.computeMonitorKey();
+
     this.createTray();
+    this.startSimulationLoop();
     this.startMonitorWatch();
     this.emitter.emit('ready');
   }
 
-  /** Send a system notification (title + body). */
+  /** Send a native system notification. */
   notify(title: string, body = ''): void {
     try {
-      const { Notification: NativeNotificationCtor } = getNativeWebview();
-      new NativeNotificationCtor(title, { body });
+      this.runtimeLoader.showNotification(title, body);
     } catch {
-      /* notifications unsupported */
+      /* unsupported */
     }
   }
 
-  /** Quit the app: close every pet window and stop the event loop. */
+  /** Quit the app: stop loops, dispose all pets/windows/tray, and exit native loop. */
   quit(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.simTimer) clearInterval(this.simTimer);
     if (this.monitorTimer) clearInterval(this.monitorTimer);
+    this.simTimer = null;
     this.monitorTimer = null;
-    for (const pet of [...this.pets.values()]) {
-      this.pets.delete(pet.id);
+
+    const allPets = [...this.pets.values()];
+    this.pets.clear();
+    for (const pet of allPets) {
       pet.dispose();
     }
-    for (const pet of this.pendingPets.splice(0)) pet.dispose();
-    try {
-      this.tray?.dispose();
-    } catch {
-      /* already gone */
-    }
+    this.stageManager.dispose();
+    this.world.dispose();
     this.tray = null;
-    try {
-      this.utilityWindow?.dispose();
-    } catch {
-      /* already gone */
-    }
-    this.utilityWindow = null;
     this.emitter.emit('quit');
     try {
-      this.app?.exit();
+      this.nativeApp?.exit();
     } catch {
       /* already exiting */
     }
+    this.nativeApp = null;
+  }
+
+  // ── Monitors ───────────────────────────────────────────────────────────────
+
+  /** Current monitor descriptors (physical px on Win/Linux; AppKit logical points on macOS). */
+  getMonitors(): MonitorLike[] {
+    if (this.nativeApp && !this.options.monitors) {
+      this.refreshMonitors();
+    }
+    return this.world.getMonitors();
+  }
+
+  /** Index of the primary monitor in `getMonitors()`. */
+  getPrimaryIndex(): number {
+    if (this.nativeApp && !this.options.monitors) {
+      this.refreshMonitors();
+    }
+    return this.world.getPrimaryIndex();
+  }
+
+  private refreshMonitors(): void {
+    const platform = this.world.getPlatform();
+    if (platform === 'darwin') {
+      const macScreens = getMacOSScreenGeometries();
+      if (macScreens && macScreens.length > 0) {
+        const monitors: MonitorLike[] = macScreens.map((s, idx) => ({
+          name: `Screen ${idx + 1}`,
+          scaleFactor: s.scaleFactor,
+          position: { x: Math.round(s.logical.x), y: Math.round(s.logical.y) },
+          size: { width: Math.round(s.logical.width), height: Math.round(s.logical.height) },
+          insets: { ...s.insets },
+        }));
+        this.world.setMonitors(monitors, 0);
+        return;
+      }
+    }
+
+    const native = this.stageManager.readNativeMonitors();
+    if (native && native.monitors.length > 0) {
+      this.world.setMonitors(native.monitors, native.primaryIndex);
+    }
+  }
+
+  private startSimulationLoop(): void {
+    this.lastSimAt = Date.now();
+    this.simTimer = setInterval(() => {
+      if (this.disposed) return;
+      const now = Date.now();
+      const dt = Math.min((now - this.lastSimAt) / 1000, 0.05);
+      this.lastSimAt = now;
+      this.world.setReduceMotion(prefersReducedMotionSafe());
+      this.world.tick(dt);
+      this.stageManager.flushDirtyPets();
+    }, SIM_TICK_MS);
+    this.simTimer.unref?.();
+  }
+
+  private startMonitorWatch(): void {
+    this.monitorTimer = setInterval(() => {
+      if (this.disposed) return;
+      if (this.world.getPlatform() === 'darwin') {
+        const macScreens = getMacOSScreenGeometries();
+        if (macScreens && macScreens.length > 0) {
+          const monitors: MonitorLike[] = macScreens.map((s, idx) => ({
+            name: `Screen ${idx + 1}`,
+            scaleFactor: s.scaleFactor,
+            position: { x: Math.round(s.logical.x), y: Math.round(s.logical.y) },
+            size: { width: Math.round(s.logical.width), height: Math.round(s.logical.height) },
+            insets: { ...s.insets },
+          }));
+          this.world.setMonitors(monitors, 0);
+        }
+      } else {
+        const native = this.stageManager.readNativeMonitors();
+        if (native && native.monitors.length > 0) {
+          this.world.setMonitors(native.monitors, native.primaryIndex);
+        }
+      }
+      const key = this.computeMonitorKey();
+      if (key !== this.monitorsKey) {
+        this.monitorsKey = key;
+      }
+    }, 5000);
+    this.monitorTimer.unref?.();
+  }
+
+  private computeMonitorKey(): string {
+    const monitors = this.world.getMonitors();
+    const primary = this.world.getPrimaryIndex();
+    return (
+      `${primary}:` +
+      monitors
+        .map((m) => {
+          const ins = m.insets;
+          const k = ins ? `/${ins.left},${ins.top},${ins.right},${ins.bottom}` : '';
+          return `${m.position.x},${m.position.y},${m.size.width}x${m.size.height}@${m.scaleFactor}${k}`;
+        })
+        .join('|')
+    );
   }
 
   // ── Tray ───────────────────────────────────────────────────────────────────
 
   private createTray(): void {
     const trayOpts = this.options.tray;
-    if (!trayOpts) return;
+    if (!trayOpts || !this.nativeApp) return;
     try {
-      this.tray = this.app.createTrayIcon({
+      this.tray = this.nativeApp.createTrayIcon({
         id: 'webview-pet',
         icon: { data: toIconBytes(trayOpts.icon) },
         tooltip: trayOpts.tooltip ?? 'webview-pet',
-        menu: { items: this.trayMenuItems() },
+        menu: { items: this.buildTrayMenuItems() },
       });
+      this.stageManager.setTray(this.tray);
     } catch (err) {
       console.warn('[webview-pet] tray creation failed', err);
       this.tray = null;
     }
   }
 
-  private trayMenuItems(): Array<{ id: string; label: string }> {
-    const items: Array<{ id: string; label: string }> = [];
+  private buildTrayMenuItems(): NativeTrayMenuItem[] {
+    const items: NativeTrayMenuItem[] = [];
     for (const pet of this.pets.values()) {
       items.push({ id: `toggle:${pet.id}`, label: `${pet.name} (${pet.id})` });
     }
-    if (!this.options.tray?.hideQuit) items.push({ id: 'quit', label: '退出' });
+    if (this.options.tray?.items) {
+      for (const custom of this.options.tray.items) {
+        items.push({ id: custom.id, label: custom.label });
+      }
+    }
+    if (!this.options.tray?.hideQuit) {
+      items.push({ id: 'quit', label: '退出' });
+    }
     return items;
   }
 
   private refreshTray(): void {
     if (!this.tray) return;
     try {
-      this.tray.setMenu({ items: this.trayMenuItems() });
+      this.tray.setMenu({ items: this.buildTrayMenuItems() });
     } catch {
       /* disposed */
     }
@@ -470,116 +409,44 @@ export class PetApp {
     if (id.startsWith('toggle:')) {
       const pet = this.pets.get(id.slice(7));
       if (!pet) return;
-      if (pet.window && pet.window.win.isVisible()) pet.hide();
-      else pet.show();
+      if (pet.engine.hidden) pet.show();
+      else pet.hide();
       return;
     }
     for (const pet of this.pets.values()) {
-      pet.handleRendererEvent('menu-click', { menuId: id });
+      pet.engine.onMenuClick(id);
     }
   }
 
-  // ── Display watching ───────────────────────────────────────────────────────
+  // ── Internal close/dispose hooks ───────────────────────────────────────────
 
-  private startMonitorWatch(): void {
-    this.monitorsKey = this.monitorKey();
-    this.monitorTimer = setInterval(() => {
-      this.monitorsCache = null; // force a fresh read
-      const monitors = this.getMonitors();
-      const key = this.monitorKey();
-      if (key === this.monitorsKey) return;
-      this.monitorsKey = key;
-      for (const pet of this.pets.values()) pet.updateMonitors(monitors, this.primaryIndexCache);
-    }, 5000);
-    this.monitorTimer.unref?.();
-  }
-
-  private monitorKey(): string {
-    const monitors = this.getMonitors();
-    return `${this.primaryIndexCache}:` + monitors
-      .map((m) => {
-        const ins = m.insets;
-        const insKey = ins ? `/${ins.left},${ins.top},${ins.right},${ins.bottom}` : '';
-        return `${m.position.x},${m.position.y},${m.size.width}x${m.size.height}@${m.scaleFactor}${insKey}`;
-      })
-      .join('|');
-  }
-
-  /** Current monitor descriptors (physical pixels on Win/Linux; AppKit logical points on macOS). */
-  getMonitors(): MonitorLike[] {
-    if (this.monitorsCache) return this.monitorsCache;
-    try {
-      // Any window can enumerate monitors; use the first pet's window if one
-      // exists, otherwise a long-lived hidden utility window. (A disposed probe
-      // would queue application-close-requested and kill the app at startup.)
-      const anyWin = [...this.pets.values()].find((p) => p.window)?.window?.win;
-      const win = anyWin ?? this.ensureUtilityWindow();
-      const raw = win.getAvailableMonitors().map((m) => ({
-        name: m.name,
-        scaleFactor: m.scaleFactor,
-        size: { width: m.size.width, height: m.size.height },
-        position: { x: m.position.x, y: m.position.y },
-      }));
-      const resolved = resolveMonitorsForPlatform(raw, this.options.platform ?? process.platform, this.primaryIndexCache);
-      const monitors = resolved.monitors;
-      if (monitors.length > 0) {
-        this.monitorsCache = monitors;
-        this.primaryIndexCache = resolved.logicalSpace ? 0 : this.detectPrimaryIndex(win, monitors);
-      }
-      return monitors.length > 0 ? monitors : this.fallbackMonitor();
-    } catch {
-      return this.fallbackMonitor();
+  private handlePetCloseRequest(petId: string): void {
+    const pet = this.pets.get(petId);
+    if (!pet) return;
+    if (pet.engine.requestClose()) {
+      this.removePet(petId);
     }
   }
 
-  private ensureUtilityWindow() {
-    if (!this.utilityWindow) {
-      this.utilityWindow = this.app.createBrowserWindow({
-        width: 1,
-        height: 1,
-        x: -32000,
-        y: -32000,
-        visible: false,
-        decorations: false,
-        transparent: true,
-      });
+  private handlePetDisposed(pet: Pet): void {
+    if (!this.pets.has(pet.id)) return;
+    this.pets.delete(pet.id);
+    this.stageManager.unregisterPet(pet.id);
+    this.emitter.emit('pet-removed', pet);
+    this.refreshTray();
+    if (this.started && !this.options.keepAliveAfterClose && this.pets.size === 0) {
+      this.quit();
     }
-    return this.utilityWindow;
-  }
-
-  private detectPrimaryIndex(win: NativeBrowserWindow, monitors: MonitorLike[]): number {
-    try {
-      const primary = win.getPrimaryMonitor() as MonitorLike | null;
-      if (!primary) return 0;
-      const idx = monitors.findIndex(
-        (m) =>
-          m.position.x === primary.position?.x &&
-          m.position.y === primary.position?.y &&
-          m.size.width === primary.size?.width &&
-          m.size.height === primary.size?.height,
-      );
-      return idx >= 0 ? idx : 0;
-    } catch {
-      return 0;
-    }
-  }
-
-  private fallbackMonitor(): MonitorLike[] {
-    return [{ scaleFactor: 1, size: { width: 1920, height: 1080 }, position: { x: 0, y: 0 } }];
-  }
-
-  /** Index of the primary monitor in . */
-  getPrimaryIndex(): number {
-    this.getMonitors();
-    return this.primaryIndexCache;
   }
 }
 
-function toIconBytes(icon: string | Buffer): Buffer {
-  if (Buffer.isBuffer(icon)) return icon;
-  return readFileSync(icon);
+function toIconBytes(icon: string | Uint8Array): Buffer {
+  if (typeof icon === 'string') return readFileSync(icon);
+  return Buffer.isBuffer(icon) ? icon : Buffer.from(icon);
 }
 
-// Re-exported helpers used by consumers computing custom layouts.
-export { buildRendererConfig, computeWindowMetrics };
-export type { Rect };
+function prefersReducedMotionSafe(): boolean {
+  return false;
+}
+
+export type { ClickThroughMode, MenuItemSpec, PhysicsParams, ScreenWorkArea, ThrowSensitivity };

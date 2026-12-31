@@ -1,22 +1,24 @@
 /**
- * Custom-protocol asset server: renderer files, animation webm/mov assets,
- * fonts, sounds and local bubble images, all served over `pet://localhost/…`.
+ * Custom protocol asset server (`pet://localhost/…`).
+ *
+ * Serves declarative renderer files, animation videos (with HTTP Range 206/416
+ * support and strict path-traversal checks), custom fonts, built-in click audio,
+ * and local bubble images / local animations.
  */
-import { readFile } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { extname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   hasVideoExtension,
   parseByteRange,
   preferredVideoExtensions,
-  type AnimationFormat,
-} from '../shared/media.js';
-import type { RendererConfig } from '../shared/types.js';
+} from '../core/media.js';
+import type { AnimationFormat } from '../types.js';
 
 const HERE = dirnameOfThisFile();
 
 function dirnameOfThisFile(): string {
-  // Works for both ESM (import.meta.url) and bundled output under dist/host.
   try {
     return fileURLToPath(new URL('.', import.meta.url));
   } catch {
@@ -24,13 +26,28 @@ function dirnameOfThisFile(): string {
   }
 }
 
-/** Directory holding the built renderer assets (index.html, renderer.js, …). */
-export const rendererAssetsDir = (): string => resolve(HERE, '..', 'renderer');
+export function resolveRendererAssetsDir(): string {
+  const prodDir = resolve(HERE, '..', 'renderer');
+  if (existsSync(join(prodDir, 'stage.html'))) return prodDir;
+  return resolve(HERE, '..', '..', 'src', 'renderer');
+}
+
+export function resolveBuiltInClickSoundPath(): string | null {
+  const candidates = [
+    join(resolveRendererAssetsDir(), 'sound', 'click.wav'),
+    join(resolveRendererAssetsDir(), 'assets', 'click.wav'),
+    resolve(HERE, '..', '..', 'src', 'renderer', 'assets', 'click.wav'),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
-  '.css': 'text/css',
+  '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.webm': 'video/webm',
   '.mov': 'video/quicktime',
@@ -41,6 +58,7 @@ const MIME: Record<string, string> = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
   '.ttf': 'font/ttf',
   '.otf': 'font/otf',
   '.woff': 'font/woff',
@@ -50,177 +68,211 @@ const MIME: Record<string, string> = {
   '.ogg': 'audio/ogg',
 };
 
-const mimeOf = (path: string): string => MIME[extname(path).toLowerCase()] ?? 'application/octet-stream';
+export function mimeTypeForFile(filePath: string): string {
+  return MIME[extname(filePath).toLowerCase()] ?? 'application/octet-stream';
+}
 
-/** Reject any path that escapes its base directory. */
-const inside = (base: string, target: string): boolean => {
+function isInsideDir(base: string, target: string): boolean {
   const b = resolve(base);
   const t = resolve(target);
   return t === b || t.startsWith(b + sep);
-};
-
-export interface AssetContext {
-  /** Absolute path of the pet's animation directory. */
-  assetsDir: string;
-  /** Absolute path of the custom font file, or null. */
-  fontFile: string | null;
-  /** Renderer boot config served as `/config.json` and injected into index.html. */
-  config: () => RendererConfig;
-  /** Host platform identifier (defaults to `process.platform`). */
-  platform?: string;
-  /** Animation format preference (defaults to `'auto'`). */
-  animationFormat?: AnimationFormat;
 }
 
-/**
- * Create the protocol handler for one pet window. Routes:
- * - `/` `/index.html`        boot page with the config injected
- * - `/renderer.js|styles.css|click.wav`   built renderer assets
- * - `/config.json`           the renderer boot config
- * - `/anim/<name>[.ext]`     animation assets from the pet's assetsDir (auto-resolves `.mov` on macOS)
- * - `/font/<file>`           the configured font file
- * - `/local/<abspath>`       an arbitrary local file (bubble images, local animations/sounds)
- */
-export const createAssetHandler = (ctx: AssetContext) => {
+function safeJsonStringify(value: unknown): string {
+  return JSON.stringify(value).replace(/[\u2028\u2029]/g, (c) => '\\u' + c.charCodeAt(0).toString(16));
+}
+
+export interface AssetPetInfo {
+  assetsDir: string;
+  fontFile: string | null;
+  platform: string;
+  animationFormat: AnimationFormat;
+}
+
+export interface AssetServerContext {
+  resolvePet: (petId?: string) => AssetPetInfo | null;
+  defaultPlatform: string;
+}
+
+function parseSubpath(raw: string): { petId: string | null; rest: string } {
+  const slash = raw.indexOf('/');
+  if (slash === -1) return { petId: null, rest: raw };
+  // Check whether the first segment is a known petId; if not, treat the whole string as the asset name.
+  return { petId: raw.slice(0, slash), rest: raw.slice(slash + 1) };
+}
+
+export function createAssetProtocolHandler(ctx: AssetServerContext): (request: Request) => Promise<Response> {
   return async (request: Request): Promise<Response> => {
-    const url = new URL(request.url);
-    let pathname = decodeURIComponent(url.pathname);
-    if (pathname === '/' || pathname === '') pathname = '/index.html';
     const isHead = request.method.toUpperCase() === 'HEAD';
+    let pathname = '/index.html';
+    try {
+      const url = new URL(request.url);
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      return new Response('Bad URL', { status: 400 });
+    }
+    if (pathname === '/' || pathname === '') pathname = '/index.html';
 
     const notFound = () =>
-      new Response(isHead ? null : 'Not found: ' + pathname, {
+      new Response(isHead ? null : `Not found: ${pathname}`, {
         status: 404,
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
       });
 
     try {
-      if (pathname === '/config.json') {
-        const text = JSON.stringify(ctx.config());
-        const buf = Buffer.from(text, 'utf8');
-        return new Response(isHead ? null : new Uint8Array(buf), {
-          headers: {
-            'Content-Type': MIME['.json']!,
-            'Content-Length': String(buf.length),
-          },
-        });
-      }
+      const rendererDir = resolveRendererAssetsDir();
 
-      if (pathname === '/index.html') {
-        const file = join(rendererAssetsDir(), 'index.html');
-        if (!inside(rendererAssetsDir(), file)) return notFound();
-        const html = await readFile(file, 'utf8');
-        // Escape U+2028/U+2029 so the JSON is safe to inline inside <script>.
-        const json = JSON.stringify(ctx.config()).replace(
-          new RegExp('[\\u2028\\u2029]', 'g'),
-          (c) => '\\u' + c.charCodeAt(0).toString(16),
-        );
-        const injected = html.replace(
-          /\/\*__CONFIG__\*\/null\/\*__CONFIG_END__\*\//,
-          () => json,
-        );
-        const buf = Buffer.from(injected, 'utf8');
+      if (pathname === '/index.html' || pathname === '/stage.html') {
+        const htmlPath = join(rendererDir, 'stage.html');
+        if (!isInsideDir(rendererDir, htmlPath)) return notFound();
+        const buf = Buffer.from(await readFile(htmlPath, 'utf8'), 'utf8');
         return new Response(isHead ? null : new Uint8Array(buf), {
+          status: 200,
           headers: {
             'Content-Type': MIME['.html']!,
             'Content-Length': String(buf.length),
+            'Cache-Control': 'no-store',
           },
         });
       }
 
+      if (pathname === '/stage.css' || pathname === '/renderer.js') {
+        const assetPath = join(rendererDir, pathname.slice(1));
+        if (!isInsideDir(rendererDir, assetPath)) return notFound();
+        return await serveFileWithRange(assetPath, request);
+      }
+
+      if (pathname === '/sound/click.wav') {
+        const soundPath = resolveBuiltInClickSoundPath();
+        if (!soundPath) return notFound();
+        return await serveFileWithRange(soundPath, request);
+      }
+
       if (pathname.startsWith('/anim/')) {
-        const name = pathname.slice('/anim/'.length);
-        if (!name || name.includes('..') || name.includes('/') || name.includes('\\')) return notFound();
-        const platform = ctx.platform ?? process.platform;
-        const format = ctx.animationFormat ?? 'auto';
-        const file = join(ctx.assetsDir, name);
-        if (!inside(ctx.assetsDir, file)) return notFound();
-        try {
-          return await fileResponse(file, request);
-        } catch {
-          // Extensionless animation name (e.g. `/anim/待机呼吸`): resolve on
-          // disk in platform priority order (`.mov` → `.mp4` → `.webm` on macOS).
-          if (!hasVideoExtension(name)) {
-            for (const ext of preferredVideoExtensions(platform, format)) {
-              const candidate = join(ctx.assetsDir, name + ext);
-              if (!inside(ctx.assetsDir, candidate)) continue;
-              try {
-                return await fileResponse(candidate, request);
-              } catch {
-                continue;
-              }
-            }
+        const raw = pathname.slice('/anim/'.length);
+        if (!raw || raw.includes('..') || raw.includes('\\')) return notFound();
+
+        let petInfo: AssetPetInfo | null = null;
+        let animName = raw;
+
+        const split = parseSubpath(raw);
+        if (split.petId) {
+          const byPetId = ctx.resolvePet(split.petId);
+          if (byPetId && split.rest && !split.rest.includes('..') && !split.rest.includes('/')) {
+            petInfo = byPetId;
+            animName = split.rest;
           }
+        }
+        if (!petInfo) {
+          petInfo = ctx.resolvePet();
+        }
+        if (!petInfo || !animName || animName.includes('..') || animName.includes('/')) {
           return notFound();
         }
+
+        const assetsDir = resolve(petInfo.assetsDir);
+        const exactPath = join(assetsDir, animName);
+        if (!isInsideDir(assetsDir, exactPath)) return notFound();
+        if (existsSync(exactPath)) {
+          return await serveFileWithRange(exactPath, request);
+        }
+
+        if (!hasVideoExtension(animName)) {
+          const exts = preferredVideoExtensions(petInfo.platform || ctx.defaultPlatform, petInfo.animationFormat);
+          for (const ext of exts) {
+            const candidate = join(assetsDir, animName + ext);
+            if (!isInsideDir(assetsDir, candidate)) continue;
+            if (existsSync(candidate)) {
+              return await serveFileWithRange(candidate, request);
+            }
+          }
+        }
+        return notFound();
       }
 
       if (pathname.startsWith('/font/')) {
-        if (!ctx.fontFile) return notFound();
-        return await fileResponse(ctx.fontFile, request);
+        const rawId = pathname.slice('/font/'.length);
+        const petInfo = ctx.resolvePet(rawId || undefined);
+        if (!petInfo?.fontFile) return notFound();
+        return await serveFileWithRange(petInfo.fontFile, request);
       }
 
       if (pathname.startsWith('/local/')) {
         const target = pathname.slice('/local/'.length);
-        if (!isAbsolute(target)) return notFound();
-        return await fileResponse(target, request);
+        if (!target || !isAbsolute(target)) return notFound();
+        return await serveFileWithRange(target, request);
       }
 
-      // Built renderer assets (styles.css, renderer.js, click.wav, …)
-      const file = join(rendererAssetsDir(), normalize(pathname).replace(/^([/\\])+/, ''));
-      if (!inside(rendererAssetsDir(), file)) return notFound();
-      return await fileResponse(file, request);
+      // Static fallback inside renderer assets directory
+      const rel = normalize(pathname).replace(/^([/\\])+/, '');
+      const file = join(rendererDir, rel);
+      if (!isInsideDir(rendererDir, file)) return notFound();
+      return await serveFileWithRange(file, request);
     } catch {
       return notFound();
     }
   };
-};
+}
 
 /**
- * Serve a local file with `Content-Length`, `Accept-Ranges: bytes`, and HTTP
- * `Range` (`206 Partial Content` / `416 Range Not Satisfiable`) support.
- * WKWebView / AVFoundation requires these headers when loading `.mov`/`.mp4`
- * media over a custom `WKURLSchemeHandler` protocol.
+ * Serve a local file with `Accept-Ranges: bytes`, `Content-Length`, and HTTP
+ * `Range` (`206 Partial Content` / `416 Range Not Satisfiable`) support using
+ * bounded file reads so large animation videos are not fully buffered on range probes.
  */
-async function fileResponse(file: string, request?: Request): Promise<Response> {
-  const body = await readFile(file);
-  const total = body.length;
-  const contentType = mimeOf(file);
-  const isHead = request?.method.toUpperCase() === 'HEAD';
-  const rangeHeader = request?.headers.get('range');
+export async function serveFileWithRange(filePath: string, request?: Request): Promise<Response> {
+  const fh = await open(filePath, 'r');
+  try {
+    const stat = await fh.stat();
+    if (!stat.isFile()) {
+      return new Response(null, { status: 404 });
+    }
+    const total = stat.size;
+    const contentType = mimeTypeForFile(filePath);
+    const isHead = request?.method.toUpperCase() === 'HEAD';
+    const rangeHeader = request?.headers.get('range');
 
-  if (rangeHeader) {
-    const parsed = parseByteRange(rangeHeader, total);
-    if (parsed === 'invalid') {
-      return new Response(null, {
-        status: 416,
-        headers: {
-          'Content-Type': contentType,
-          'Accept-Ranges': 'bytes',
-          'Content-Range': `bytes */${total}`,
-        },
-      });
+    if (rangeHeader) {
+      const parsed = parseByteRange(rangeHeader, total);
+      if (parsed === 'invalid') {
+        return new Response(null, {
+          status: 416,
+          headers: {
+            'Content-Type': contentType,
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes */${total}`,
+          },
+        });
+      }
+      if (parsed !== null) {
+        const len = parsed.end - parsed.start + 1;
+        const buf = Buffer.allocUnsafe(len);
+        if (!isHead && len > 0) {
+          await fh.read(buf, 0, len, parsed.start);
+        }
+        return new Response(isHead ? null : new Uint8Array(buf), {
+          status: 206,
+          headers: {
+            'Content-Type': contentType,
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes ${parsed.start}-${parsed.end}/${total}`,
+            'Content-Length': String(len),
+          },
+        });
+      }
     }
-    if (parsed !== null) {
-      const slice = body.subarray(parsed.start, parsed.end + 1);
-      return new Response(isHead ? null : new Uint8Array(slice), {
-        status: 206,
-        headers: {
-          'Content-Type': contentType,
-          'Accept-Ranges': 'bytes',
-          'Content-Range': `bytes ${parsed.start}-${parsed.end}/${total}`,
-          'Content-Length': String(slice.length),
-        },
-      });
-    }
+
+    const buf = isHead ? Buffer.alloc(0) : await fh.readFile();
+    return new Response(isHead ? null : new Uint8Array(buf), {
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(total),
+      },
+    });
+  } finally {
+    await fh.close();
   }
-
-  return new Response(isHead ? null : new Uint8Array(body), {
-    status: 200,
-    headers: {
-      'Content-Type': contentType,
-      'Accept-Ranges': 'bytes',
-      'Content-Length': String(total),
-    },
-  });
 }
+
+export { safeJsonStringify };

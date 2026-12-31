@@ -3,5 +3,6 @@ dist/
 *.tgz
 .probe/
 references/
+.zcode/
 docs/.vitepress/dist
 docs/.vitepress/cache

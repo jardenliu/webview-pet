@@ -1,28 +1,25 @@
 /**
- * Renderer entry: boots the PetSprite from the injected config and wires the
- * host bridge (IPC out via `window.ipc.postMessage`, commands in via
- * `window.__petDispatch__`).
+ * Renderer entrypoint: boots the declarative StageView and hooks
+ * `window.__petViewDispatch__`.
  */
-import { PetSprite } from './sprite.js';
-import type { HostCommand, RendererConfig } from '../shared/types.js';
+import { StageView } from './stage-view.js';
+import type { ViewCommand } from '../types.js';
 
 function boot(): void {
-  const config = window.__PET_CONFIG__ as RendererConfig | undefined;
-  if (!config) {
-    console.error('[webview-pet] missing __PET_CONFIG__');
-    return;
-  }
-  const sprite = new PetSprite(config);
-  window.__petDispatch__ = (cmd: HostCommand) => {
+  const rootEl = document.getElementById('pet-stage-root');
+  const menuLayerEl = document.getElementById('pet-menu-layer');
+  if (!rootEl || !menuLayerEl) return;
+
+  const view = new StageView(rootEl, menuLayerEl);
+  window.__petViewDispatch__ = (cmd: ViewCommand) => {
     try {
-      sprite.dispatch(cmd);
+      view.dispatch(cmd);
     } catch (err) {
-      console.error('[webview-pet] dispatch failed', cmd, err);
+      console.error('[webview-pet] view dispatch error', cmd, err);
     }
   };
-  // The host may already be pushing commands before `start()` finishes; the
-  // sprite buffers nothing but every command is idempotent enough to run.
-  sprite.start();
+  view.start();
+  window.addEventListener('beforeunload', () => view.dispose());
 }
 
 if (document.readyState === 'loading') {
