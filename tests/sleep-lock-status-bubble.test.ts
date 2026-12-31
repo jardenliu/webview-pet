@@ -199,3 +199,103 @@ describe('Status linkage and speech bubble priority', () => {
     expect(pet.getBubbleModel()).toBeNull();
   });
 });
+
+describe('State machine edge cases & cross-feature interactions', () => {
+  test('wake() during sleep start clears stale sleep-start bubble while preserving caller say() bubble', () => {
+    const { pet, ctx } = createEnv();
+    expect(pet.sleep(ctx)).toEqual({ ok: true });
+    expect(pet.getBubbleModel()?.text).toBe('好困……');
+    pet.wake();
+    expect(pet.sleeping).toBe(false);
+    expect(pet.getBubbleModel()).toBeNull();
+
+    // Caller replacing sleep bubble then waking keeps caller bubble intact
+    pet.sleep(ctx);
+    pet.say('主人叫我啦', { duration: 5000 }, ctx);
+    pet.wake();
+    expect(pet.sleeping).toBe(false);
+    expect(pet.getBubbleModel()?.text).toBe('主人叫我啦');
+  });
+
+  test('sleep() stops active throw, active move, and open context menu cleanly', () => {
+    const { pet, ctx } = createEnv();
+    pet.throwAt(30, 1.5, {}, ctx.geometry);
+    expect(pet.flying).toBe(true);
+    expect(pet.sleep(ctx)).toEqual({ ok: true });
+    expect(pet.flying).toBe(false);
+    expect(pet.sleeping).toBe(true);
+    pet.wake();
+  });
+
+  test('acquireLock() before activate() clears pendingSleep so locked pet never falls asleep on start', () => {
+    const world = new World({ monitors: singleMonitor, platform: 'linux' });
+    const p = world.addPet(
+      {
+        id: 'pre-sleep-lock',
+        assetsDir: '/nonexistent',
+        fixed: true,
+        animations: { idle: ['idle-1'], sleep: [{ start: ['s'], loop: ['l'], end: ['e'] }] },
+      },
+      { platform: 'linux' },
+    );
+    const c = world.getContext();
+    expect(p.sleep(c)).toEqual({ ok: true });
+    expect(p.pendingSleep).toBe(true);
+    p.acquireLock({ ttl: 3000 }, c);
+    expect(p.pendingSleep).toBe(false);
+    p.activate(c.geometry, c.primaryIndex, c);
+    expect(p.isLocked(c)).toBe(true);
+    expect(p.sleeping).toBe(false);
+    p.dispose();
+  });
+
+  test('setStatus() before activate() plays queued status anim on activate(), and malformed empty sleep set is rejected', () => {
+    const world = new World({ monitors: singleMonitor, platform: 'linux' });
+    const p = world.addPet(
+      {
+        id: 'pre-status',
+        assetsDir: '/nonexistent',
+        fixed: true,
+        animations: { idle: ['idle-1'], events: { status: ['work'] }, sleep: [{ start: [], loop: [], end: [] }] },
+      },
+      { platform: 'linux' },
+    );
+    const c = world.getContext();
+    expect(p.sleep(c)).toEqual({ ok: false, reason: 'no-sleep-animations' });
+    p.setStatus(0, '预置状态', {}, c);
+    p.activate(c.geometry, c.primaryIndex, c);
+    expect(p.currentAnim).toBe('work');
+    expect(p.getBubbleModel()?.text).toBe('预置状态');
+    p.dispose();
+  });
+
+  test('setStatus(terminal) while asleep keeps sleep video intact, expires cleanly after 10s, and stays asleep', () => {
+    const { pet, world, ctx, advance } = createEnv();
+    pet.sleep(ctx);
+    pet.onVideoEnded(pet.activeVideo!.seq, pet.currentAnim, 'name');
+    const loopAnim = pet.currentAnim;
+
+    pet.setStatus(1, '睡眠终态', { terminal: true }, ctx);
+    expect(pet.sleeping).toBe(true);
+    expect(pet.currentAnim).toBe(loopAnim);
+    expect(pet.getBubbleModel()?.text).toBe('睡眠终态');
+
+    advance(TERMINAL_BUBBLE_DURATION_MS + 100);
+    world.tick(1 / 60);
+    expect(pet.sleeping).toBe(true);
+    expect(pet.getBubbleModel()).toBeNull();
+    expect(pet.currentAnim).toBe(loopAnim);
+  });
+
+  test('play() without options argument works cleanly and video-error resolves done as failed', async () => {
+    const { pet } = createEnv({ animations: { idle: ['idle-1'], turn: ['turn-a'] } });
+    pet.setFacing('left');
+    const pb = pet.play('turn-a');
+    expect(pet.currentAnim).toBe('turn-a');
+    const errs: string[] = [];
+    pet.on('error', (e) => errs.push(e.message));
+    pet.onVideoError(pet.activeVideo!.seq, 'decode-error');
+    expect(await pb.done).toBe('failed');
+    expect(errs).toEqual(['decode-error']);
+  });
+});

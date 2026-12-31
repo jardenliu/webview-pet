@@ -293,6 +293,7 @@ export class PetEngine {
   private statusExpiresAt: number | null = null;
 
   private sayState: SayState | null = null;
+  private sleepBubbleActive = false;
 
   // ── Interaction & motion drivers ───────────────────────────────────────────
   menuOpen = false;
@@ -495,6 +496,8 @@ export class PetEngine {
       const p = this.pendingPlay;
       this.pendingPlay = null;
       this.executePlay(p.name, p.options, p.playbackId, ctx);
+    } else if (!this.lockId && !this.sleeping && this.resumeStatusAnim()) {
+      // Resume any status level configured before activate().
     } else if (this.config.animations.idle.length > 0) {
       this.playIdle();
     }
@@ -798,6 +801,7 @@ export class PetEngine {
   say(text: string, options: SayOptions, ctx: PetEngineContext): void {
     const duration = options.duration ?? this.bubbleConfig.durationMs ?? BUBBLE_DURATION_MS;
     const nowMs = this.now(ctx);
+    this.sleepBubbleActive = false;
     this.sayState = {
       text: String(text ?? ''),
       image: resolveMediaUrl(options.image),
@@ -816,13 +820,14 @@ export class PetEngine {
   }
 
   clearBubble(): void {
+    this.sleepBubbleActive = false;
     this.sayState = null;
     this.notifyChange();
   }
 
   // ── Playback & Random Chain ────────────────────────────────────────────────
 
-  play(name: string, options: PlayOptions & { url?: string }, ctx: PetEngineContext): PlaybackHandle {
+  play(name: string, options: PlayOptions & { url?: string } = {}, ctx: PetEngineContext): PlaybackHandle {
     const playbackId = `pb-${this.now(ctx).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     if (this.sleeping && !this.lockId) {
       this.sayRandom(this.sleepTexts.refuse ?? ['我在睡觉……'], SLEEP_REFUSE_MS, ctx);
@@ -1076,22 +1081,27 @@ export class PetEngine {
   // ── Sleep ──────────────────────────────────────────────────────────────────
 
   sleep(ctx: PetEngineContext): SleepResult {
-    if (!this.config.animations.sleep?.length) return { ok: false, reason: 'no-sleep-animations' };
+    const validSets = (this.config.animations.sleep ?? []).filter(
+      (s) => s.start.length > 0 && s.loop.length > 0 && s.end.length > 0,
+    );
+    if (validSets.length === 0) return { ok: false, reason: 'no-sleep-animations' };
     if (this.sleeping || this.pendingSleep) return { ok: false, reason: 'already-sleeping' };
     if (this.isLocked(ctx)) return { ok: false, reason: 'locked' };
-    const set = pickSleepSet(this.config.animations.sleep);
+    const set = pickSleepSet(validSets);
     if (!set) return { ok: false, reason: 'no-sleep-animations' };
     if (!this.active) {
       this.pendingSleep = true;
       return { ok: true };
     }
-    this.beginSleepSequence(ctx);
+    this.beginSleepSequence(ctx, validSets);
     return { ok: true };
   }
 
-  private beginSleepSequence(ctx: PetEngineContext): void {
-    const sets = this.config.animations.sleep;
-    if (!sets || sets.length === 0) return;
+  private beginSleepSequence(ctx: PetEngineContext, validSets?: readonly import('../types.js').SleepSet[]): void {
+    const sets =
+      validSets ??
+      (this.config.animations.sleep ?? []).filter((s) => s.start.length > 0 && s.loop.length > 0 && s.end.length > 0);
+    if (sets.length === 0) return;
     const set = pickSleepSet(sets);
     if (!set) return;
     const payload: SleepPayload = {
@@ -1103,12 +1113,19 @@ export class PetEngine {
     this.sleeping = true;
     this.sleepSet = payload;
     this.sleepPhase = 'start';
+    this.cancelDrag();
+    this.stopThrow();
     this.stopMotion();
+    this.closeMenu();
     this.clearStatusInternal(false);
     this.currentAnim = payload.start;
     this.lastSource = 'name';
     this.playOnce(payload.start);
-    this.sayRandom(this.sleepTexts.start, SLEEP_REFUSE_MS, ctx);
+    this.sleepBubbleActive = false;
+    if (this.sleepTexts.start && this.sleepTexts.start.length > 0) {
+      this.sayRandom(this.sleepTexts.start, SLEEP_REFUSE_MS, ctx);
+      this.sleepBubbleActive = true;
+    }
     this.emit('sleep-started');
     this.notifyChange();
   }
@@ -1118,12 +1135,17 @@ export class PetEngine {
     if (!this.sleeping) return;
     if (this.sleepPhase === 'end') return;
     if (this.sleepPhase === 'start') {
-      // Interrupted while falling asleep: cancel cleanly without playing wake-up clip.
+      // Interrupted while falling asleep: cancel cleanly without playing wake-up clip or leaving stale sleep bubble.
       this.sleeping = false;
       this.sleepSet = null;
       this.sleepPhase = null;
+      if (this.sleepBubbleActive) {
+        this.sleepBubbleActive = false;
+        this.sayState = null;
+      }
       this.emit('sleep-ended');
       if (this.active) this.playIdle();
+      this.notifyChange();
       return;
     }
     if (this.sleepSet) {
@@ -1141,7 +1163,8 @@ export class PetEngine {
   acquireLock(options: { ttl?: number }, ctx: PetEngineContext): LockHandle {
     const ttl = Math.max(MIN_LOCK_TTL_MS, options.ttl ?? this.lockTtl);
     this.lockTtl = ttl;
-    // Acquiring wakes the pet first (matches documented third-party takeover semantics).
+    // Clear any pre-start pending sleep and wake the pet first (matches documented third-party takeover semantics).
+    this.pendingSleep = false;
     if (this.sleeping) this.wake();
 
     const id = this.lockId ?? `lock-${this.now(ctx).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
