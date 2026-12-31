@@ -211,12 +211,16 @@ export class StageView {
   start(): void {
     const vw = Number(window.innerWidth) || 800;
     const vh = Number(window.innerHeight) || 600;
+    const scrW = Number(window.screen?.width) || vw;
+    const scrH = Number(window.screen?.height) || vh;
     const dpr = Number(window.devicePixelRatio) || 1;
     const screenWorkArea = readScreenWorkArea();
     this.sendEvent({
       t: 'ready',
       viewportWidth: vw,
       viewportHeight: vh,
+      screenWidth: scrW,
+      screenHeight: scrH,
       dpr,
       ...(screenWorkArea ? { screenWorkArea } : {}),
     });

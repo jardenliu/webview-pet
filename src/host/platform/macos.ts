@@ -341,6 +341,18 @@ static napi_value cb_cursor(napi_env env, napi_callback_info info) {
   napi_set_named_property(env, res, "y", mk_num(env, xy[1]));
   return res;
 }
+static napi_value cb_frame(napi_env env, napi_callback_info info) {
+  size_t argc = 5; napi_value args[5] = {0};
+  napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+  uint64_t h = 0; bool lossless = false;
+  double x = 0, y = 0, w = 0, ht = 0;
+  if (argc >= 1) napi_get_value_bigint_uint64(env, args[0], &h, &lossless);
+  if (argc >= 2) napi_get_value_double(env, args[1], &x);
+  if (argc >= 3) napi_get_value_double(env, args[2], &y);
+  if (argc >= 4) napi_get_value_double(env, args[3], &w);
+  if (argc >= 5) napi_get_value_double(env, args[4], &ht);
+  napi_value res; napi_get_boolean(env, wp_set_window_frame(h, x, y, w, ht), &res); return res;
+}
 static napi_value cb_screens(napi_env env, napi_callback_info info) {
   (void)info; double buf[16 * 9]; int32_t n = wp_read_screens(buf, 16);
   napi_value arr; napi_create_array_with_length(env, (size_t)n, &arr);
@@ -365,15 +377,17 @@ static napi_value cb_screens(napi_env env, napi_callback_info info) {
 }
 __attribute__((visibility("default")))
 napi_value napi_register_module_v1(napi_env env, napi_value exports) {
-  napi_value f1, f2, f3, f4;
+  napi_value f1, f2, f3, f4, f5;
   napi_create_function(env, "configureWindow", (size_t)-1, cb_configure, NULL, &f1);
   napi_create_function(env, "setActivationPolicy", (size_t)-1, cb_activation, NULL, &f2);
   napi_create_function(env, "getCursorPosition", (size_t)-1, cb_cursor, NULL, &f3);
   napi_create_function(env, "getScreenGeometries", (size_t)-1, cb_screens, NULL, &f4);
+  napi_create_function(env, "setWindowFrame", (size_t)-1, cb_frame, NULL, &f5);
   napi_set_named_property(env, exports, "configureWindow", f1);
   napi_set_named_property(env, exports, "setActivationPolicy", f2);
   napi_set_named_property(env, exports, "getCursorPosition", f3);
   napi_set_named_property(env, exports, "getScreenGeometries", f4);
+  napi_set_named_property(env, exports, "setWindowFrame", f5);
   return exports;
 }
 `;
@@ -617,6 +631,14 @@ function loadNodeAddonSync(): MacOSBridge | null {
           return normalizeScreens((mod.getScreenGeometries as () => unknown)());
         } catch {
           return null;
+        }
+      },
+      setWindowFrame(handle, x, y, width, height) {
+        try {
+          if (typeof mod.setWindowFrame !== 'function') return false;
+          return Boolean((mod.setWindowFrame as (h: bigint, x: number, y: number, w: number, ht: number) => boolean)(handle, x, y, width, height));
+        } catch {
+          return false;
         }
       },
     };

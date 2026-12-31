@@ -439,12 +439,14 @@ export class StageManager {
     const scaleFactor = monitors[monitorIndex]?.scaleFactor ?? 1;
     const platform = this.world.getPlatform();
 
-    const useLogicalPos =
-      platform === 'darwin' && Boolean(resolveMacOSBridgeSync()?.setWindowFrame);
-    // On macOS with unconstrained window support, cover the full monitor panel in
-    // AppKit logical points so transparent upper margin never clips or triggers clamping.
-    // On Windows/Linux, align directly to usable work area `area` so winY >= 0 always.
-    const frame = platform === 'darwin' && useLogicalPos ? panel : area;
+    const isMac = platform === 'darwin';
+    const hasMacFrameControl = isMac && Boolean(resolveMacOSBridgeSync()?.setWindowFrame);
+    // On macOS, AppKit NSWindow coordinates and sizes ALWAYS operate in logical points (`logical: true`),
+    // even when clang / Xcode CLT is unavailable or when running under Node.js without setWindowFrame.
+    const useLogicalPos = isMac;
+    // With unconstrained AppKit frame control, cover the full monitor panel; otherwise align to
+    // usable work area `area` (with ready-time self-healing) so AppKit never clips or halves the window.
+    const frame = hasMacFrameControl ? panel : area;
     const originX = Math.round(frame.x);
     const originY = Math.max(0, Math.round(frame.y));
     const width = Math.max(1, Math.round(frame.width));
@@ -589,8 +591,7 @@ export class StageManager {
       engine.boxY + computePetCanvasHeight(engine.size) / 2,
     ) ?? geom.areas[0] ?? geom.hull;
     const metrics = computeCompactMetrics(engine, area, this.world.getPlatform());
-    const useLogicalPos =
-      this.world.getPlatform() === 'darwin' && Boolean(resolveMacOSBridgeSync()?.setWindowFrame);
+    const useLogicalPos = this.world.getPlatform() === 'darwin';
 
     const win = this.app!.createBrowserWindow({
       title: engine.name,
@@ -798,14 +799,24 @@ export class StageManager {
         if (ev.viewportWidth > 0 && surface.width > 0) {
           surface.cssToScreenScale = surface.width / ev.viewportWidth;
         }
-        // Re-apply macOS first-mouse hook now that WKWebView has mounted its native subviews.
-        if (this.world.getPlatform() === 'darwin') {
+        // Re-apply macOS first-mouse hook now that WKWebView has mounted its native subviews,
+        // and verify/heal the stage window size against the real logical screen dimensions.
+        const isMac = this.world.getPlatform() === 'darwin';
+        const hasMacScreenBridge = isMac && Boolean(resolveMacOSBridgeSync()?.getScreenGeometries);
+        if (isMac) {
           this.applyMacOSWindowBehavior(surface, false);
+          if (surface.mode === 'stage' && !this.opts.onWorkAreaReported) {
+            this.healMacOSStageGeometry(surface, ev, hasMacScreenBridge);
+          }
         }
-        if (ev.screenWorkArea && !surface.useLogicalPos && !this.workAreaApplied) {
+        const shouldApplyWorkArea = !surface.useLogicalPos || (isMac && !hasMacScreenBridge);
+        if (ev.screenWorkArea && shouldApplyWorkArea && !this.workAreaApplied) {
           this.opts.onWorkAreaReported?.(ev.screenWorkArea);
           if (this.world.applyScreenWorkArea(ev.screenWorkArea)) {
             this.workAreaApplied = true;
+            if (isMac && surface.mode === 'stage') {
+              this.repositionStageSurface(surface);
+            }
           }
         }
         this.sendToSurface(surface, this.buildStageInitCommand(surface));
@@ -829,10 +840,15 @@ export class StageManager {
       }
 
       case 'work-area': {
-        if (!surface.useLogicalPos && ev.screenWorkArea) {
+        const isMac = this.world.getPlatform() === 'darwin';
+        const hasMacScreenBridge = isMac && Boolean(resolveMacOSBridgeSync()?.getScreenGeometries);
+        if ((!surface.useLogicalPos || (isMac && !hasMacScreenBridge)) && ev.screenWorkArea) {
           this.opts.onWorkAreaReported?.(ev.screenWorkArea);
           if (this.world.applyScreenWorkArea(ev.screenWorkArea)) {
             this.workAreaApplied = true;
+            if (isMac && surface.mode === 'stage') {
+              this.repositionStageSurface(surface);
+            }
           }
         }
         return;
@@ -1144,14 +1160,88 @@ export class StageManager {
       surface.macOSConfigured = true;
       if (surface.useLogicalPos) {
         const bridge = resolveMacOSBridgeSync();
-        bridge?.setWindowFrame?.(
-          handle,
-          surface.origin.x,
-          surface.origin.y,
-          surface.width,
-          surface.height,
-        );
+        const setFrame = bridge?.setWindowFrame;
+        if (bridge && setFrame) {
+          setFrame.call(bridge, handle, surface.origin.x, surface.origin.y, surface.width, surface.height);
+        }
       }
+    }
+  }
+
+  /**
+   * Verify on WKWebView ready that the macOS stage window matches the true
+   * AppKit logical display size (`window.screen.width/height`). If Tao or a
+   * missing ObjC bridge created a shrunken / half-DPI window (e.g. 1/4 of
+   * top-left corner on Retina 2x), immediately correct the monitor geometry
+   * and resize the window back to full logical screen dimensions.
+   */
+  private healMacOSStageGeometry(
+    surface: WindowSurface,
+    ev: { viewportWidth: number; viewportHeight: number; screenWidth?: number; screenHeight?: number; screenWorkArea?: ScreenWorkArea },
+    hasMacScreenBridge: boolean,
+  ): void {
+    const scrW = Number(ev.screenWidth) || 0;
+    const scrH = Number(ev.screenHeight) || 0;
+    const vpW = Number(ev.viewportWidth) || 0;
+    const vpH = Number(ev.viewportHeight) || 0;
+    if (!(scrW > 0 && scrH > 0)) return;
+
+    // Detect half-DPI / shrunken window: either the window viewport itself is half the logical screen,
+    // or the configured stage width disagrees significantly with the logical screen width.
+    const viewportTooSmall =
+      (vpW > 0 && vpW < scrW * 0.75) ||
+      (vpH > 0 && vpH < scrH * 0.65 && !ev.screenWorkArea);
+    const configuredMismatch =
+      !hasMacScreenBridge && (Math.abs(surface.width - scrW) > 8 || Math.abs(surface.height - scrH) > 8);
+
+    if (!viewportTooSmall && !configuredMismatch) return;
+
+    // Recompute monitor list around this screen's exact AppKit logical bounds.
+    const currentMonitors = this.world.getMonitors();
+    const idx = Math.max(0, Math.min(surface.monitorIndex, currentMonitors.length - 1));
+    const nextMonitors = currentMonitors.map((m, i) => {
+      if (i !== idx) return m;
+      const wa = ev.screenWorkArea;
+      const insets = wa
+        ? {
+            left: Math.max(0, Math.round(wa.x)),
+            top: Math.max(0, Math.round(wa.y)),
+            right: Math.max(0, Math.round(scrW - (wa.x + wa.width))),
+            bottom: Math.max(0, Math.round(scrH - (wa.y + wa.height))),
+          }
+        : m.insets;
+      return {
+        ...m,
+        position: { x: 0, y: 0 },
+        size: { width: Math.round(scrW), height: Math.round(scrH) },
+        ...(insets ? { insets } : {}),
+      };
+    });
+    this.world.setMonitors(nextMonitors, this.world.getPrimaryIndex());
+    surface.useLogicalPos = true;
+    const geom = this.world.getGeometry();
+    const target = resolveRect(
+      geom.areas,
+      surface.origin.x + surface.width / 2,
+      surface.origin.y + surface.height / 2,
+    );
+    const hasFrameBridge = Boolean(resolveMacOSBridgeSync()?.setWindowFrame);
+    const frame = hasFrameBridge
+      ? geom.panels[surface.monitorIndex] ?? target ?? geom.hull
+      : target ?? { x: 0, y: 0, width: Math.round(scrW), height: Math.round(scrH) };
+    if (frame) {
+      surface.origin = { x: Math.round(frame.x), y: Math.max(0, Math.round(frame.y)) };
+      surface.width = Math.max(1, Math.round(frame.width));
+      surface.height = Math.max(1, Math.round(frame.height));
+      const bridge = resolveMacOSBridgeSync();
+      const setFrame = bridge?.setWindowFrame;
+      if (bridge && setFrame) {
+        setFrame.call(bridge, surface.win.getNativeHandle(), surface.origin.x, surface.origin.y, surface.width, surface.height);
+      } else {
+        surface.win.setSize(surface.width, surface.height, true);
+        surface.win.setPosition(surface.origin.x, surface.origin.y, true);
+      }
+      surface.cssToScreenScale = 1;
     }
   }
 

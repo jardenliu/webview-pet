@@ -56,6 +56,50 @@ describe('Unified Stage Window & Platform Adapters', () => {
     app.quit();
   });
 
+  test('macOS without clang bridge converts Retina 2x physical monitor to full logical screen with logical: true (never 1/4 top-left)', async () => {
+    // Simulate a Mac without Xcode CLT (bridge === null) where Tao getAvailableMonitors() returns physical pixels
+    _resetMacOSBridgeForTest({ platform: 'darwin', bridge: null });
+    const retinaPhysical = [
+      { name: 'Retina 2x', scaleFactor: 2, position: { x: 0, y: 0 }, size: { width: 2880, height: 1800 } },
+    ];
+    const runtime = createFakeRuntime(retinaPhysical);
+    const app = new PetApp({ runtimeLoader: runtime.loader, platform: 'darwin' });
+    const pet = app.createPet({ id: 'mac-retina', assetsDir: '/x', size: 360, animations: { idle: ['待机'] } });
+
+    await app.start();
+    const stageWin = runtime.windows.find((w) => w.options.title === 'webview-pet-stage-0');
+    expect(stageWin).toBeDefined();
+    // Must divide 2880x1800 @ 2x into 1440x900 logical points AND pass logical: true (never 720x450!)
+    expect(stageWin!.options.logical).toBe(true);
+    expect(stageWin!.options.width).toBe(1440);
+    expect(stageWin!.options.height).toBe(900);
+    expect(stageWin!.options.x).toBe(0);
+
+    // Ready self-heal: if WKWebView somehow starts at half viewport (720x450 vs screen 1440x900), heal to 1440x900
+    stageWin!.triggerIpc({
+      t: 'ready',
+      viewportWidth: 720,
+      viewportHeight: 450,
+      screenWidth: 1440,
+      screenHeight: 900,
+      dpr: 2,
+      screenWorkArea: { winX: 0, winY: 0, x: 0, y: 25, width: 1440, height: 805 },
+    });
+    expect(stageWin!.options.logical).toBe(true);
+    expect(stageWin!.x).toBe(0);
+    expect(stageWin!.y).toBe(25);
+    expect(stageWin!.width).toBe(1440);
+    expect(stageWin!.height).toBe(805);
+
+    // Compact fallback on macOS without bridge must also use logical: true
+    pet.setClickThrough(false);
+    const compactWin = runtime.windows.find((w) => w.options.title === 'mac-retina');
+    expect(compactWin).toBeDefined();
+    expect(compactWin!.options.logical).toBe(true);
+
+    app.quit();
+  });
+
   test('macOS bridge is a safe no-op on non-darwin and forwards calls cleanly on darwin', () => {
     _resetMacOSBridgeForTest({ platform: 'linux' });
     expect(configureMacOSApplication({ accessory: true })).toBe(false);

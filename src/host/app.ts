@@ -290,6 +290,30 @@ export class PetApp {
         this.world.setMonitors(monitors, 0);
         return;
       }
+      // macOS fallback when native ObjC bridge is unavailable (e.g. clang / Xcode CLT missing):
+      // Tao's getAvailableMonitors() reports physical pixels, so divide by scaleFactor to obtain
+      // AppKit logical points so logical: true windows always fill the full display (never 1/4!).
+      const native = this.stageManager.readNativeMonitors();
+      if (native && native.monitors.length > 0) {
+        const existing = this.world.getMonitors();
+        const logicalMonitors: MonitorLike[] = native.monitors.map((m, idx) => {
+          const scale = m.scaleFactor > 0 ? m.scaleFactor : 1;
+          const prev = existing[idx];
+          return {
+            name: m.name,
+            scaleFactor: scale,
+            position: { x: Math.round(m.position.x / scale), y: Math.round(m.position.y / scale) },
+            size: {
+              width: Math.max(1, Math.round(m.size.width / scale)),
+              height: Math.max(1, Math.round(m.size.height / scale)),
+            },
+            ...(prev?.insets ? { insets: { ...prev.insets } } : {}),
+          };
+        });
+        this.world.setMonitors(logicalMonitors, native.primaryIndex);
+        return;
+      }
+      return;
     }
 
     const native = this.stageManager.readNativeMonitors();
@@ -316,16 +340,8 @@ export class PetApp {
     this.monitorTimer = setInterval(() => {
       if (this.disposed) return;
       if (this.world.getPlatform() === 'darwin') {
-        const macScreens = getMacOSScreenGeometries();
-        if (macScreens && macScreens.length > 0) {
-          const monitors: MonitorLike[] = macScreens.map((s, idx) => ({
-            name: `Screen ${idx + 1}`,
-            scaleFactor: s.scaleFactor,
-            position: { x: Math.round(s.logical.x), y: Math.round(s.logical.y) },
-            size: { width: Math.round(s.logical.width), height: Math.round(s.logical.height) },
-            insets: { ...s.insets },
-          }));
-          this.world.setMonitors(monitors, 0);
+        if (!this.options.monitors) {
+          this.refreshMonitors();
         }
       } else {
         const native = this.stageManager.readNativeMonitors();

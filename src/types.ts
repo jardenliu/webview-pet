@@ -502,7 +502,15 @@ export interface InteractiveRect {
 }
 
 export type ViewEvent =
-  | { t: 'ready'; viewportWidth: number; viewportHeight: number; dpr: number; screenWorkArea?: ScreenWorkArea }
+  | {
+      t: 'ready';
+      viewportWidth: number;
+      viewportHeight: number;
+      screenWidth?: number;
+      screenHeight?: number;
+      dpr: number;
+      screenWorkArea?: ScreenWorkArea;
+    }
   | {
       t: 'pointer-down';
       petId: string;
