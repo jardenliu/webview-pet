@@ -2,6 +2,15 @@
 
 本文件记录 `webview-pet` 各版本的重要变更。
 
+## [0.4.1] - 2026-12-31
+
+### 修复 (Fixed)
+
+- **macOS Retina 2x 屏幕窗口被缩成左上角 1/4 区域修复**
+  - 在 Node.js 运行时的 Objective-C N-API 插件（`src/host/platform/macos.ts`）中补齐 `setWindowFrame` 导出，修复 Node.js 下 `useLogicalPos` 失效导致逻辑尺寸在 2x Retina 屏上被折半的问题；
+  - macOS 平台舞台窗口与紧凑窗口统一以 AppKit 逻辑坐标 `logical: true` 创建、缩放与定位，即使未安装 `clang` / Xcode Command Line Tools 时也不再折半；
+  - 当 macOS 原生桥接不可用时，将 Tao 返回的物理像素显示器尺寸按 `scaleFactor` 换算为 AppKit 逻辑点，并在 WKWebView `ready` 阶段增加基于 `window.screen` 的尺寸自愈校验。
+
 ## [0.4.0] - 2026-12-31
 
 全量彻底重构版本（100% 保持 `PetApp` / `Pet` 公开调用方法、构造参数、配置类型与事件契约不变，继续零 Electron、零新增运行时依赖）：
